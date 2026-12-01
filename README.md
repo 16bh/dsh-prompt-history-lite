@@ -78,6 +78,7 @@ dsh plugin --profile <你的 profile> add link:$PWD/dsh-prompt-history-lite
 - **历史按需计算**：宿主在收到请求时才从 `session.snapshotEvents()` 倒着扫一遍，不缓存事件、不订阅会话事件。
 - **模型路由跟着会话走**：优先 `sessionController.resolveAgent(sessionId)` 拿会话当前模型，拿不到才退回最近一次请求头里的 provider/model。
 - **浮层不用 portal**：加载器只提供 `react`，所以模板面板和 toast 用原生 DOM 挂到 `document.body`。
+- **配色全走宿主主题令牌**：面板、输入框、按钮、toast 一律用 `--dsw-alias-*`（`bg-layer-1` / `label-primary` / `border-l3` / `toast-bg` / `markdown-code-block` 等），没有一处硬编码颜色，所以浅色、深色（`body[data-ds-dark-theme]`）自动跟随，宿主换主题不用改插件。
 - **模板只存一份**：模板库是 localStorage 里的一条数组（`dsh-prompt-history-lite.templates`），不存在 key 才用内置 5 条起步模板；增删改都是整表覆写，没有定时同步、没有服务端。
 
 ## 开发
