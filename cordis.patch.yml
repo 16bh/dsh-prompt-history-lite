@@ -1,0 +1,4 @@
+# dsh-prompt-history-lite：随 profile 加载的插件条目
+- insert:
+    - id: prompt-history-lite
+      name: dsh-prompt-history-lite
