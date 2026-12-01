@@ -4,7 +4,7 @@
  * 只做三件事：
  *   1. 空输入时按 ↑ 召回上一条发送过的消息（宿主现算，本页首次按 ↑ 时拉一次，浏览结束失效）
  *   2. 输入框动作行的 ✨：调宿主用当前会话模型把草稿改写成结构化提示词
- *   3. 输入框动作行的 📋：常用提示词面板，点一行按光标位置写进草稿
+ *   3. 输入框动作行的 📋：常用提示词面板，点一行按光标位置写进草稿，模板可增删改（localStorage）
  *
  * 性能约束（上游 dsh-prompt-history 卡顿的根因就是这些常驻监听）：
  *   - 只有 1 个 document keydown 监听，随组件卸载移除
@@ -86,10 +86,10 @@ window.__ModuleLoader__.load({
     }
 
     /* ---------------------------------------------------------------- */
-    /*  五条起步模板：写死，不做增删改                                    */
+    /*  模板库：localStorage 持久化，首次用五条起步模板                    */
     /* ---------------------------------------------------------------- */
 
-    const TEMPLATES = [
+    const BUILTIN_TEMPLATES = [
       {
         id: 'review',
         title: '代码审查',
@@ -131,6 +131,93 @@ window.__ModuleLoader__.load({
           + '代码：\n',
       },
     ]
+
+    const TEMPLATES_KEY = 'dsh-prompt-history-lite.templates'
+    const MAX_TITLE = 60
+    const MAX_HINT = 80
+    const MAX_BODY = 8000
+
+    function templateId() {
+      return 'tpl-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7)
+    }
+
+    // 规整一条模板；标题或正文为空就当无效，不落库
+    function cleanTemplate(raw) {
+      if (raw === null || typeof raw !== 'object') return null
+      const title = typeof raw.title === 'string' ? raw.title.trim() : ''
+      const text = typeof raw.body === 'string' ? raw.body : ''
+      if (title === '' || text.trim() === '') return null
+      const hint = typeof raw.hint === 'string' ? raw.hint.trim() : ''
+      const id = typeof raw.id === 'string' && raw.id !== '' ? raw.id : templateId()
+      return {
+        id: id,
+        title: title.slice(0, MAX_TITLE),
+        hint: hint.slice(0, MAX_HINT),
+        body: text.slice(0, MAX_BODY),
+      }
+    }
+
+    let templatesCache = null
+
+    // 从没写过 → 用起步模板；写过就是用户自己的，删光了也不回填
+    function readTemplates() {
+      if (templatesCache !== null) return templatesCache
+      let stored = null
+      try {
+        stored = JSON.parse(window.localStorage.getItem(TEMPLATES_KEY) || 'null')
+      } catch (error) {
+        stored = null
+      }
+      if (Array.isArray(stored)) {
+        templatesCache = stored.map(cleanTemplate).filter(function (item) {
+          return item !== null
+        })
+      } else {
+        templatesCache = BUILTIN_TEMPLATES.map(function (item) {
+          return { id: item.id, title: item.title, hint: item.hint, body: item.body }
+        })
+      }
+      return templatesCache
+    }
+
+    function writeTemplates(next) {
+      templatesCache = next
+      try {
+        window.localStorage.setItem(TEMPLATES_KEY, JSON.stringify(next))
+      } catch (error) {
+        /* 隐私模式写不进去就只在本次会话生效 */
+      }
+    }
+
+    function saveTemplate(raw) {
+      const item = cleanTemplate(raw)
+      if (item === null) return null
+      const list = readTemplates().slice()
+      const at = list.findIndex(function (one) {
+        return one.id === item.id
+      })
+      if (at === -1) list.push(item)
+      else list[at] = item
+      writeTemplates(list)
+      return item
+    }
+
+    function removeTemplate(id) {
+      const list = readTemplates()
+      const at = list.findIndex(function (one) {
+        return one.id === id
+      })
+      if (at === -1) return null
+      writeTemplates(list.slice(0, at).concat(list.slice(at + 1)))
+      return { item: list[at], index: at }
+    }
+
+    function restoreTemplate(item, index) {
+      const list = readTemplates().slice()
+      const at = Math.max(0, Math.min(index, list.length))
+      list.splice(at, 0, item)
+      writeTemplates(list)
+    }
 
     /* ---------------------------------------------------------------- */
     /* 编辑器：rc.5 的 DOM 钩子与 InputActions                          */
@@ -366,33 +453,208 @@ window.__ModuleLoader__.load({
 
         const head = document.createElement('div')
         head.className = 'dsh-phl-panel-head'
-        head.textContent = '常用提示词'
-        const hint = document.createElement('span')
-        hint.className = 'dsh-phl-panel-hint'
-        hint.textContent = '点一行插入草稿'
-        head.appendChild(hint)
+        const headTitle = document.createElement('span')
+        headTitle.textContent = '常用提示词'
+        const headHint = document.createElement('span')
+        headHint.className = 'dsh-phl-panel-hint'
+        headHint.textContent = '点一行插入草稿'
+        const addButton = document.createElement('button')
+        addButton.type = 'button'
+        addButton.className = 'dsh-phl-tool'
+        addButton.textContent = '＋ 新增'
+        addButton.title = '新增模板'
+        addButton.addEventListener('mousedown', function (event) {
+          event.preventDefault()
+        })
+        addButton.addEventListener('click', function (event) {
+          event.preventDefault()
+          renderForm(null)
+        })
+        const headTools = document.createElement('span')
+        headTools.className = 'dsh-phl-panel-tools'
+        headTools.appendChild(headHint)
+        headTools.appendChild(addButton)
+        head.appendChild(headTitle)
+        head.appendChild(headTools)
         panel.appendChild(head)
 
-        TEMPLATES.forEach(function (item) {
-          const row = document.createElement('button')
-          row.type = 'button'
-          row.className = 'dsh-phl-row'
-          row.addEventListener('mousedown', function (event) {
+        const body = document.createElement('div')
+        body.className = 'dsh-phl-body'
+        panel.appendChild(body)
+
+        let formOpen = false
+
+        function tool(label, title, run) {
+          const button = document.createElement('button')
+          button.type = 'button'
+          button.className = 'dsh-phl-tool'
+          button.textContent = label
+          button.title = title
+          button.addEventListener('mousedown', function (event) {
             event.preventDefault()
           })
-          const title = document.createElement('span')
-          title.className = 'dsh-phl-row-title'
-          title.textContent = item.title
-          const desc = document.createElement('span')
-          desc.className = 'dsh-phl-row-hint'
-          desc.textContent = item.hint
-          row.appendChild(title)
-          row.appendChild(desc)
-          row.addEventListener('click', function () {
-            insert(item)
+          button.addEventListener('click', function (event) {
+            event.preventDefault()
+            event.stopPropagation()
+            run()
           })
-          panel.appendChild(row)
-        })
+          return button
+        }
+
+        function renderList() {
+          formOpen = false
+          headTitle.textContent = '常用提示词'
+          headHint.style.display = ''
+          addButton.style.display = ''
+          body.textContent = ''
+
+          const list = readTemplates()
+          if (list.length === 0) {
+            const empty = document.createElement('div')
+            empty.className = 'dsh-phl-empty'
+            empty.textContent = '还没有模板，点右上角「新增」建一条'
+            body.appendChild(empty)
+            return
+          }
+
+          list.forEach(function (item) {
+            const row = document.createElement('div')
+            row.className = 'dsh-phl-row'
+
+            const main = document.createElement('button')
+            main.type = 'button'
+            main.className = 'dsh-phl-row-main'
+            main.addEventListener('mousedown', function (event) {
+              event.preventDefault()
+            })
+            const title = document.createElement('span')
+            title.className = 'dsh-phl-row-title'
+            title.textContent = item.title
+            const desc = document.createElement('span')
+            desc.className = 'dsh-phl-row-hint'
+            desc.textContent = item.hint
+            main.appendChild(title)
+            main.appendChild(desc)
+            main.addEventListener('click', function () {
+              insert(item)
+            })
+            row.appendChild(main)
+
+            const tools = document.createElement('span')
+            tools.className = 'dsh-phl-row-tools'
+            tools.appendChild(tool('编辑', '编辑这条模板', function () {
+              renderForm(item)
+            }))
+            tools.appendChild(tool('删除', '删除这条模板', function () {
+              drop(item)
+            }))
+            row.appendChild(tools)
+
+            body.appendChild(row)
+          })
+        }
+
+        function renderForm(item) {
+          formOpen = true
+          const editing = item !== null && item !== undefined
+          headTitle.textContent = editing ? '编辑模板' : '新增模板'
+          headHint.style.display = 'none'
+          addButton.style.display = 'none'
+          body.textContent = ''
+
+          const form = document.createElement('div')
+          form.className = 'dsh-phl-form'
+
+          const titleInput = document.createElement('input')
+          titleInput.type = 'text'
+          titleInput.className = 'dsh-phl-field'
+          titleInput.placeholder = '标题，例如：写发布说明'
+          titleInput.maxLength = MAX_TITLE
+          titleInput.value = editing ? item.title : ''
+
+          const hintInput = document.createElement('input')
+          hintInput.type = 'text'
+          hintInput.className = 'dsh-phl-field'
+          hintInput.placeholder = '一句话说明，可留空'
+          hintInput.maxLength = MAX_HINT
+          hintInput.value = editing ? item.hint : ''
+
+          const bodyInput = document.createElement('textarea')
+          bodyInput.className = 'dsh-phl-field dsh-phl-field-body'
+          bodyInput.rows = 6
+          bodyInput.placeholder = '正文。点这一行时会把这段文字按光标位置写进草稿。'
+          bodyInput.value = editing ? item.body : ''
+
+          const foot = document.createElement('div')
+          foot.className = 'dsh-phl-form-foot'
+          const save = document.createElement('button')
+          save.type = 'button'
+          save.className = 'dsh-phl-primary'
+          save.textContent = editing ? '保存' : '添加'
+          save.addEventListener('click', function () {
+            commit()
+          })
+          foot.appendChild(save)
+          foot.appendChild(tool('取消', '返回模板列表', function () {
+            renderList()
+          }))
+
+          form.appendChild(titleInput)
+          form.appendChild(hintInput)
+          form.appendChild(bodyInput)
+          form.appendChild(foot)
+          body.appendChild(form)
+
+          function commit() {
+            const title = titleInput.value.trim()
+            const text = bodyInput.value
+            if (title === '') {
+              toast('模板先要有个标题')
+              return
+            }
+            if (text.trim() === '') {
+              toast('模板正文不能为空')
+              return
+            }
+            const saved = saveTemplate({
+              id: editing ? item.id : templateId(),
+              title: title,
+              hint: hintInput.value.trim(),
+              body: text,
+            })
+            if (saved === null) {
+              toast('没能保存模板')
+              return
+            }
+            renderList()
+            toast(editing ? '已保存模板「' + saved.title + '」' : '已添加模板「' + saved.title + '」')
+          }
+
+          function onFormKey(event) {
+            if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return
+            if (event.target === bodyInput) return
+            event.preventDefault()
+            commit()
+          }
+
+          titleInput.addEventListener('keydown', onFormKey)
+          hintInput.addEventListener('keydown', onFormKey)
+        }
+
+        function drop(item) {
+          const removed = removeTemplate(item.id)
+          if (removed === null) return
+          renderList()
+          toast('已删除模板「' + item.title + '」', {
+            label: '撤销',
+            run: function () {
+              restoreTemplate(removed.item, removed.index)
+              renderList()
+            },
+          })
+        }
+
+        renderList()
 
         document.body.appendChild(panel)
         place()
@@ -456,6 +718,11 @@ window.__ModuleLoader__.load({
           if (event.key !== 'Escape') return
           event.preventDefault()
           event.stopPropagation()
+          // 正在编辑表单就退回列表，不直接把面板关掉，免得辛苦写的内容一下没了
+          if (formOpen) {
+            renderList()
+            return
+          }
           setOpen(false)
         }
 
@@ -647,7 +914,7 @@ window.__ModuleLoader__.load({
         option('enhance', '✨ 提示词增强',
           '用当前会话的模型把草稿改写成结构化提示词：角色与目标、上下文与约束、可执行步骤、输出格式、验收标准。', prefs),
         option('templates', '📋 提示词模板',
-          '在输入框动作行打开常用提示词面板：代码审查 / 解释代码 / 写测试 / 找边界情况 / 重构建议。', prefs))
+          '在输入框动作行打开常用提示词面板。内置 5 条起步模板（代码审查 / 解释代码 / 写测试 / 找边界情况 / 重构建议），可以自己增删改。', prefs))
     }
 
     function option(key, title, desc, prefs) {
@@ -679,12 +946,27 @@ window.__ModuleLoader__.load({
       '.dsh-phl-btn[data-busy="true"] .dsh-phl-glyph{animation:dsh-phl-pulse 1.2s ease-in-out infinite}',
       '@keyframes dsh-phl-pulse{0%,100%{opacity:1}50%{opacity:.35}}',
       '.dsh-phl-panel{position:fixed;z-index:2147483000;display:flex;flex-direction:column;gap:2px;padding:8px;border-radius:12px;border:1px solid var(--dsw-alias-border-secondary,rgba(0,0,0,.1));background:var(--dsw-alias-bg-elevated,#fff);box-shadow:0 12px 32px rgba(0,0,0,.16);font-size:13px}',
-      '.dsh-phl-panel-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:2px 8px 6px;font-weight:600;color:var(--dsw-alias-label-primary,#111)}',
+      '.dsh-phl-panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:2px 8px 6px;font-weight:600;color:var(--dsw-alias-label-primary,#111)}',
+      '.dsh-phl-panel-tools{display:inline-flex;align-items:center;gap:8px;font-weight:400}',
       '.dsh-phl-panel-hint{font-weight:400;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a)}',
-      '.dsh-phl-row{display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;padding:7px 8px;border:0;border-radius:8px;background:transparent;text-align:left;cursor:pointer}',
+      '.dsh-phl-body{display:flex;flex-direction:column;gap:2px;max-height:min(52vh,360px);overflow-y:auto}',
+      '.dsh-phl-row{display:flex;align-items:center;gap:4px;border-radius:8px}',
       '.dsh-phl-row:hover{background:var(--dsw-alias-bg-layer-2,rgba(0,0,0,.05))}',
+      '.dsh-phl-row-main{display:flex;flex-direction:column;align-items:flex-start;gap:2px;flex:1 1 auto;min-width:0;padding:7px 8px;border:0;border-radius:8px;background:transparent;text-align:left;cursor:pointer;font:inherit;color:inherit}',
       '.dsh-phl-row-title{font-weight:500;color:var(--dsw-alias-label-primary,#111)}',
-      '.dsh-phl-row-hint{font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a)}',
+      '.dsh-phl-row-hint{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a)}',
+      '.dsh-phl-row-tools{display:inline-flex;gap:2px;flex:0 0 auto;padding-right:6px;opacity:0;transition:opacity .12s ease}',
+      '.dsh-phl-row:hover .dsh-phl-row-tools,.dsh-phl-row:focus-within .dsh-phl-row-tools{opacity:1}',
+      '.dsh-phl-tool{border:0;border-radius:6px;padding:4px 7px;background:transparent;color:var(--dsw-alias-label-secondary,#5b5b5b);font:inherit;font-size:11px;line-height:1.2;cursor:pointer}',
+      '.dsh-phl-tool:hover{background:var(--dsw-alias-bg-layer-3,rgba(0,0,0,.1))}',
+      '.dsh-phl-empty{padding:12px 8px;font-size:12px;color:var(--dsw-alias-label-tertiary,#8a8a8a)}',
+      '.dsh-phl-form{display:flex;flex-direction:column;gap:6px;padding:2px 4px 4px}',
+      '.dsh-phl-field{box-sizing:border-box;width:100%;padding:6px 8px;border:1px solid var(--dsw-alias-border-secondary,rgba(0,0,0,.14));border-radius:8px;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#111);font:inherit;font-size:13px;outline:none}',
+      '.dsh-phl-field:focus{border-color:var(--dsw-alias-label-secondary,#5b5b5b)}',
+      '.dsh-phl-field-body{min-height:92px;resize:vertical;line-height:1.5}',
+      '.dsh-phl-form-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px}',
+      '.dsh-phl-primary{border:1px solid var(--dsw-alias-border-secondary,rgba(0,0,0,.14));border-radius:8px;padding:5px 12px;background:var(--dsw-alias-bg-layer-2,rgba(0,0,0,.06));color:var(--dsw-alias-label-primary,#111);font:inherit;font-size:12px;font-weight:600;cursor:pointer}',
+      '.dsh-phl-primary:hover{background:var(--dsw-alias-bg-layer-3,rgba(0,0,0,.1))}',
       '.dsh-phl-toast{position:fixed;left:50%;bottom:48px;z-index:2147483001;display:flex;align-items:center;gap:10px;max-width:min(560px,calc(100vw - 48px));padding:9px 14px;border-radius:10px;background:var(--dsw-alias-bg-inverse,#1f1f1f);color:var(--dsw-alias-label-inverse,#fff);box-shadow:0 10px 28px rgba(0,0,0,.22);font-size:13px;line-height:1.45;opacity:0;transform:translate(-50%,8px);pointer-events:none;transition:opacity .16s ease,transform .16s ease}',
       '.dsh-phl-toast.is-on{opacity:1;transform:translate(-50%,0);pointer-events:auto}',
       '.dsh-phl-toast-action{border:0;background:transparent;color:inherit;font:inherit;font-weight:600;text-decoration:underline;cursor:pointer;padding:0}',

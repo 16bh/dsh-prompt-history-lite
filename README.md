@@ -42,6 +42,8 @@ DeepSeek Harness 输入框的**轻量**提示词小工具：历史召回、提�
 
 点一行就把正文按**光标位置**写进草稿——不会发送，也不会覆盖你已经写的内容。
 
+模板可以自己维护：右上角「＋ 新增」加一条，行尾「编辑」改标题/说明/正文，「删除」删掉（误删有撤销）。改完存在浏览器 localStorage 里，刷新和重启都在；把 5 条起步模板全删了也不会自己长回来，空面板会提示你新增。
+
 ### 设置
 
 设置 → 提示词历史 Lite，两个开关，都默认打开：
@@ -73,6 +75,7 @@ dsh plugin --profile <你的 profile> add link:$PWD/dsh-prompt-history-lite
 - **历史按需计算**：宿主在收到请求时才从 `session.snapshotEvents()` 倒着扫一遍，不缓存事件、不订阅会话事件。
 - **模型路由跟着会话走**：优先 `sessionController.resolveAgent(sessionId)` 拿会话当前模型，拿不到才退回最近一次请求头里的 provider/model。
 - **浮层不用 portal**：加载器只提供 `react`，所以模板面板和 toast 用原生 DOM 挂到 `document.body`。
+- **模板只存一份**：模板库是 localStorage 里的一条数组（`dsh-prompt-history-lite.templates`），不存在 key 才用内置 5 条起步模板；增删改都是整表覆写，没有定时同步、没有服务端。
 
 ## 开发
 
