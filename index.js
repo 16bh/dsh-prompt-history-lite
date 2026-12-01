@@ -228,11 +228,16 @@ function readSelection(agent) {
   return route
 }
 
+function tooLong(ceiling) {
+  return new Error('改写结果超过 ' + ceiling + ' 字，已中止；草稿太长的话先精简再试')
+}
+
 async function enhance(llm, route, draft) {
   const abort = new AbortController()
   const timer = setTimeout(() => abort.abort(), ENHANCE_TIMEOUT_MS)
   const ceiling = MAX_DRAFT_CHARS * 2
   let text = ''
+  let overflowed = false
   try {
     const stream = llm.stream({
       provider: route.provider,
@@ -247,15 +252,22 @@ async function enhance(llm, route, draft) {
     for await (const chunk of stream) {
       if (chunk === null || typeof chunk !== 'object') continue
       if (chunk.type !== 'text-delta' || typeof chunk.text !== 'string') continue
+      // 超上限就别把半截结构化提示词当成功结果交出去
+      if (text.length + chunk.text.length > ceiling) {
+        overflowed = true
+        abort.abort()
+        break
+      }
       text += chunk.text
-      if (text.length > ceiling) break
     }
   } catch (error) {
+    if (overflowed) throw tooLong(ceiling)
     if (abort.signal.aborted) throw new Error('模型响应超时，请稍后重试')
     throw error
   } finally {
     clearTimeout(timer)
   }
+  if (overflowed) throw tooLong(ceiling)
   return text
 }
 

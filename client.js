@@ -136,6 +136,7 @@ window.__ModuleLoader__.load({
     const MAX_TITLE = 60
     const MAX_HINT = 80
     const MAX_BODY = 8000
+    const MAX_TEMPLATES = 200
 
     function templateId() {
       return 'tpl-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7)
@@ -169,7 +170,8 @@ window.__ModuleLoader__.load({
         stored = null
       }
       if (Array.isArray(stored)) {
-        templatesCache = stored.map(cleanTemplate).filter(function (item) {
+        // 存储被外部写脏（扩展、控制台、旧版本）时别把几万条全渲染出来
+        templatesCache = stored.slice(0, MAX_TEMPLATES).map(cleanTemplate).filter(function (item) {
           return item !== null
         })
       } else {
@@ -181,9 +183,10 @@ window.__ModuleLoader__.load({
     }
 
     function writeTemplates(next) {
-      templatesCache = next
+      const capped = next.length > MAX_TEMPLATES ? next.slice(0, MAX_TEMPLATES) : next
+      templatesCache = capped
       try {
-        window.localStorage.setItem(TEMPLATES_KEY, JSON.stringify(next))
+        window.localStorage.setItem(TEMPLATES_KEY, JSON.stringify(capped))
       } catch (error) {
         /* 隐私模式写不进去就只在本次会话生效 */
       }
@@ -271,20 +274,24 @@ window.__ModuleLoader__.load({
       return '请求失败（HTTP ' + status + '）'
     }
 
+    // 请求真的失败（路由没加载、未放行、宿主异常）就抛出来，
+    // 让上层提示一次；「确实没有历史」仍然安静地返回空数组
     async function fetchHistory(sessionId) {
-      try {
-        const url = endpoint(HISTORY_ENDPOINT) + '?sessionId=' + encodeURIComponent(sessionId)
-        const response = await fetch(url, { headers: { accept: 'application/json' } })
-        const payload = await response.json()
-        if (payload === null || payload.ok !== true || payload.value === undefined || payload.value === null) return []
-        const prompts = payload.value.prompts
-        if (!Array.isArray(prompts)) return []
-        return prompts.filter(function (item) {
-          return typeof item === 'string' && item !== ''
-        })
-      } catch (error) {
-        return []
+      if (sessionId === '') return []
+      const url = endpoint(HISTORY_ENDPOINT) + '?sessionId=' + encodeURIComponent(sessionId)
+      const response = await fetch(url, { headers: { accept: 'application/json' } })
+      const payload = await response.json().catch(function () {
+        return null
+      })
+      if (response.ok !== true || payload === null || payload.ok !== true) {
+        throw new Error(failureText(payload, response))
       }
+      const value = payload.value
+      const prompts = value === null || value === undefined ? undefined : value.prompts
+      if (!Array.isArray(prompts)) return []
+      return prompts.filter(function (item) {
+        return typeof item === 'string' && item !== ''
+      })
     }
 
     /* ---------------------------------------------------------------- */
@@ -338,10 +345,23 @@ window.__ModuleLoader__.load({
       const actionsRef = useRef(props.inputActions)
       const sessionRef = useRef(props.sessionId)
       const busyRef = useRef(false)
+      const aliveRef = useRef(true)
+      const abortRef = useRef(null)
       draftRef.current = props.draft
       phaseRef.current = props.phase
       actionsRef.current = props.inputActions
       sessionRef.current = props.sessionId
+
+      // 卸载就掐掉在途请求，别让回调再回来碰已经没了的输入框
+      useEffect(function () {
+        aliveRef.current = true
+        return function () {
+          aliveRef.current = false
+          const inflight = abortRef.current
+          abortRef.current = null
+          if (inflight !== null && typeof inflight.abort === 'function') inflight.abort()
+        }
+      }, [])
 
       const run = useCallback(async function () {
         if (busyRef.current) return
@@ -357,13 +377,20 @@ window.__ModuleLoader__.load({
         const phase = phaseRef.current
         if (phase === 'submitting' || phase === 'sending') return
 
+        // 请求可能跑几十秒，期间用户会继续打字甚至会话都换了；
+        // 记下发起时的会话与草稿，回来对不上就不许覆盖
+        const sessionId = sessionRef.current
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        abortRef.current = controller
+
         busyRef.current = true
         setBusy(true)
         try {
           const response = await fetch(endpoint(ENHANCE_ENDPOINT), {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionId: sessionRef.current, draft: text }),
+            body: JSON.stringify({ sessionId: sessionId, draft: text }),
+            ...(controller === null ? {} : { signal: controller.signal }),
           })
           const payload = await response.json().catch(function () {
             return null
@@ -378,6 +405,11 @@ window.__ModuleLoader__.load({
             toast('模型没有返回内容，请重试')
             return
           }
+          if (aliveRef.current === false) return
+          if (sessionRef.current !== sessionId || draftRef.current !== text) {
+            toast('草稿已经变了，没有覆盖；需要的话再点一次 ✨')
+            return
+          }
           const actions = actionsRef.current
           if (actions === null || actions === undefined || typeof actions.setDraft !== 'function') {
             toast('输入框当前不可写，请重试')
@@ -388,6 +420,12 @@ window.__ModuleLoader__.load({
           toast('已改写为结构化提示词', {
             label: '撤销',
             run: function () {
+              if (aliveRef.current === false) return
+              // 改写完用户又编辑过，撤销会把新写的内容也吞掉
+              if (draftRef.current !== rewritten) {
+                toast('草稿已经改过，没有撤销')
+                return
+              }
               const now = actionsRef.current
               if (now !== null && now !== undefined && typeof now.setDraft === 'function') {
                 now.setDraft(text)
@@ -396,10 +434,13 @@ window.__ModuleLoader__.load({
             },
           })
         } catch (error) {
+          if (aliveRef.current === false) return
+          if (controller !== null && controller.signal.aborted === true) return
           toast('改写失败：' + messageOf(error))
         } finally {
+          if (controller !== null && abortRef.current === controller) abortRef.current = null
           busyRef.current = false
-          setBusy(false)
+          if (aliveRef.current !== false) setBusy(false)
         }
       }, [])
 
@@ -455,9 +496,6 @@ window.__ModuleLoader__.load({
         head.className = 'dsh-phl-panel-head'
         const headTitle = document.createElement('span')
         headTitle.textContent = '常用提示词'
-        const headHint = document.createElement('span')
-        headHint.className = 'dsh-phl-panel-hint'
-        headHint.textContent = '点一行插入草稿'
         const addButton = document.createElement('button')
         addButton.type = 'button'
         addButton.className = 'dsh-phl-tool'
@@ -472,7 +510,6 @@ window.__ModuleLoader__.load({
         })
         const headTools = document.createElement('span')
         headTools.className = 'dsh-phl-panel-tools'
-        headTools.appendChild(headHint)
         headTools.appendChild(addButton)
         head.appendChild(headTitle)
         head.appendChild(headTools)
@@ -504,7 +541,6 @@ window.__ModuleLoader__.load({
         function renderList() {
           formOpen = false
           headTitle.textContent = '常用提示词'
-          headHint.style.display = ''
           addButton.style.display = ''
           body.textContent = ''
 
@@ -558,7 +594,6 @@ window.__ModuleLoader__.load({
           formOpen = true
           const editing = item !== null && item !== undefined
           headTitle.textContent = editing ? '编辑模板' : '新增模板'
-          headHint.style.display = 'none'
           addButton.style.display = 'none'
           body.textContent = ''
 
@@ -582,6 +617,7 @@ window.__ModuleLoader__.load({
           const bodyInput = document.createElement('textarea')
           bodyInput.className = 'dsh-phl-field dsh-phl-field-body'
           bodyInput.rows = 6
+          bodyInput.maxLength = MAX_BODY
           bodyInput.placeholder = '正文。点这一行时会把这段文字按光标位置写进草稿。'
           bodyInput.value = editing ? item.body : ''
 
@@ -614,6 +650,10 @@ window.__ModuleLoader__.load({
             }
             if (text.trim() === '') {
               toast('模板正文不能为空')
+              return
+            }
+            if (!editing && readTemplates().length >= MAX_TEMPLATES) {
+              toast('最多存 ' + MAX_TEMPLATES + ' 条模板，先删几条再添')
               return
             }
             const saved = saveTemplate({
@@ -806,6 +846,17 @@ window.__ModuleLoader__.load({
           actions.setDraft(text)
         }
 
+        // 退出浏览：把用户原来的草稿还回去（进入浏览时草稿必须是空的，所以就是清空）
+        function leaveBrowse() {
+          if (browse === null || browse.index === -1) return
+          const saved = browse.saved
+          browse.index = -1
+          browse.saved = ''
+          browse.lastSet = saved
+          browse.prompts = []
+          writeDraft(saved)
+        }
+
         // delta +1 = 更旧（列表是新→旧），-1 = 更新
         function step(delta) {
           if (browse === null) return
@@ -814,11 +865,7 @@ window.__ModuleLoader__.load({
           if (next >= browse.prompts.length) return
           // 从最新再往回按 ↓，就把用户原来的草稿还给他，退出浏览
           if (next < 0) {
-            const saved = browse.saved
-            browse.index = -1
-            browse.lastSet = saved
-            browse.prompts = []
-            writeDraft(saved)
+            leaveBrowse()
             return
           }
           browse.index = next
@@ -832,6 +879,9 @@ window.__ModuleLoader__.load({
             browse.loading = true
             try {
               browse.prompts = await fetchHistory(liveRef.current.sessionId)
+            } catch (error) {
+              browse.prompts = []
+              toast('读取历史失败：' + messageOf(error))
             } finally {
               browse.loading = false
             }
@@ -849,6 +899,16 @@ window.__ModuleLoader__.load({
           if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
           if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return
           const key = event.key
+
+          // 浏览到一半按 Esc：直接退出并还原草稿，不用一路按 ↓ 退回去
+          if (key === 'Escape') {
+            if (browse === null || browse.index === -1) return
+            event.preventDefault()
+            event.stopPropagation()
+            leaveBrowse()
+            return
+          }
+
           if (key !== 'ArrowUp' && key !== 'ArrowDown') return
 
           const live = liveRef.current
@@ -948,7 +1008,6 @@ window.__ModuleLoader__.load({
       '.dsh-phl-panel{position:fixed;z-index:2147483000;display:flex;flex-direction:column;gap:2px;padding:8px;border-radius:12px;border:1px solid var(--dsw-alias-border-secondary,rgba(0,0,0,.1));background:var(--dsw-alias-bg-elevated,#fff);box-shadow:0 12px 32px rgba(0,0,0,.16);font-size:13px}',
       '.dsh-phl-panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:2px 8px 6px;font-weight:600;color:var(--dsw-alias-label-primary,#111)}',
       '.dsh-phl-panel-tools{display:inline-flex;align-items:center;gap:8px;font-weight:400}',
-      '.dsh-phl-panel-hint{font-weight:400;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a)}',
       '.dsh-phl-body{display:flex;flex-direction:column;gap:2px;max-height:min(52vh,360px);overflow-y:auto}',
       '.dsh-phl-row{display:flex;align-items:center;gap:4px;border-radius:8px}',
       '.dsh-phl-row:hover{background:var(--dsw-alias-bg-layer-2,rgba(0,0,0,.05))}',

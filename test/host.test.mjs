@@ -187,6 +187,22 @@ test('增强：空草稿 400，没有模型服务 503，拿不到路由 409', as
   assert.equal((await call(routes2, 'POST', ENHANCE, '', JSON.stringify({ sessionId: 's1', draft: 'x' }))).status, 409)
 })
 
+test('增强：输出超过长度上限时中止，不把半截结果当成功返回', async () => {
+  const llm = {
+    async *stream() {
+      for (let i = 0; i < 40; i += 1) {
+        yield { type: 'text-delta', index: 0, text: 'x'.repeat(4000) }
+      }
+    },
+  }
+  const sessionController = { resolveAgent: async () => ({ agent: { model: { current: () => ({ provider: 'p', model: 'm' }) } } }) }
+  const routes = fakeCtx({ session: fakeSession([]), llm, sessionController })
+  const result = await call(routes, 'POST', ENHANCE, '', JSON.stringify({ sessionId: 's1', draft: 'x' }))
+  assert.notEqual(result.status, 200)
+  assert.equal(result.body.ok, false)
+  assert.match(result.body.error.message, /超过/)
+})
+
 test('增强：模型报错返回 502 并带上原因', async () => {
   const llm = {
     async *stream() {

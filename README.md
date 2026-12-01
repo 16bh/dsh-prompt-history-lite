@@ -11,6 +11,7 @@ DeepSeek Harness 输入框的**轻量**提示词小工具：历史召回、提�
 输入框为空时按 ↑，依次取回你在这个会话里发过的提示词，最新在前；↑ 继续往前翻，↓ 往回退，退到最新一条之后恢复你原本的草稿（和 shell 历史一个语义）。
 
 - 只在草稿为空、焦点在输入框里时才抢键，不会干扰多行编辑、选区和输入法
+- 翻到一半按 `Esc` 直接退出浏览并清空草稿，不用一路按 ↓ 退回去
 - 历史在第一次按 ↑ 时向宿主拉一次，本次浏览期间复用；草稿被改动或发送后自动失效
 - 只取真人发送的消息，注入的 AGENTS.md 之类的上下文不算
 
@@ -71,7 +72,7 @@ dsh plugin --profile <你的 profile> add link:$PWD/dsh-prompt-history-lite
 ## 实现说明
 
 - **纯 JavaScript，没有构建步骤**：`index.js` 是宿主侧（注册 `/prompt-history-lite/api/history` 和 `/prompt-history-lite/api/enhance` 两条路由），`client.js` 是浏览器侧（`window.__ModuleLoader__` 注册两个槽位）。
-- **零常驻监听**：客户端只有 1 个 `keydown` 监听（捕获阶段，挂在 `document` 上，卸载即移除），没有 MutationObserver、没有轮询、没有 `selectionchange`/`scroll`/`resize` 订阅。面板打开时才临时挂两个监听，关闭即摘。
+- **只有一个常驻监听**：客户端在 `document` 上挂 1 个捕获阶段的 `keydown`（组件卸载即移除），没有 MutationObserver、没有轮询、没有 `selectionchange`/`scroll`/`resize` 订阅。模板面板打开时才临时挂两个监听，关闭即摘。
 - **历史按需计算**：宿主在收到请求时才从 `session.snapshotEvents()` 倒着扫一遍，不缓存事件、不订阅会话事件。
 - **模型路由跟着会话走**：优先 `sessionController.resolveAgent(sessionId)` 拿会话当前模型，拿不到才退回最近一次请求头里的 provider/model。
 - **浮层不用 portal**：加载器只提供 `react`，所以模板面板和 toast 用原生 DOM 挂到 `document.body`。
