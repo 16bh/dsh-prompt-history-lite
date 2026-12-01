@@ -1,96 +1,167 @@
 # dsh-prompt-history-lite
 
-DeepSeek Harness 输入框的**轻量**提示词小工具：历史召回、提示词增强、常用模板，三件事，只此而已。
+A deliberately small prompt helper for the DeepSeek Harness composer: **recall your last message, rewrite a draft into a structured prompt, drop in a reusable template** — three everyday things and nothing else.
 
-社区插件 [dsh-prompt-history](https://github.com/Xiaofei-fei/dsh-prompt-history) 功能很全，但在输入框里常驻的东西太多，打字时会卡。这个插件把其中真正高频的三件事单独拎出来重写，其余全部砍掉：**没有剪贴板历史、没有自动补全、没有幽灵文本、没有反馈面板**。
+![The three actions in the composer action row](assets/composer.png)
 
-## 功能
+The community plugin [dsh-prompt-history](https://github.com/Xiaofei-fei/dsh-prompt-history) does much more than this, and it keeps a lot of machinery resident in the composer, which shows up as typing lag. This plugin re-implements the three parts that get used every day and drops the rest: no clipboard history, no inline autocomplete, no ghost text, no feedback panel.
 
-### 1. 空输入时按 ↑ 召回上一条消息
+## What it does
 
-输入框为空时按 ↑，依次取回你在这个会话里发过的提示词，最新在前；↑ 继续往前翻，↓ 往回退，退到最新一条之后恢复你原本的草稿（和 shell 历史一个语义）。
+### 1. `↑` on an empty composer recalls your last message
 
-- 只在草稿为空、焦点在输入框里时才抢键，不会干扰多行编辑、选区和输入法
-- 翻到一半按 `Esc` 直接退出浏览并清空草稿，不用一路按 ↓ 退回去
-- 历史在第一次按 ↑ 时向宿主拉一次，本次浏览期间复用；草稿被改动或发送后自动失效
-- 只取真人发送的消息，注入的 AGENTS.md 之类的上下文不算
+Typing nothing, press `↑` and the most recent message you sent in this session appears in the composer. Press `↑` again to walk back through older messages, `↓` to walk forward, and `↓` past the newest one restores the draft you started with. `Esc` leaves browsing at any time. Nothing is ever sent automatically.
 
-### 2. 提示词增强（✨）
+The history is read from the session on the host the first time you press `↑`, then kept for that browsing pass only — it is dropped as soon as you edit the draft or send.
 
-把当前草稿改写成更清楚、更可执行的提示词，用**当前会话正在用的模型**，不额外走一份全局默认配置。
+### 2. ✨ rewrites the draft into a structured prompt
 
-结果**流式**写进一个原文/改写对比面板，边写边看，写完由你点「应用」才进草稿——不点就不动你的输入框，也可以先「复制」或「重试」。
+The `✨` button in the composer action row sends the current draft to the session's own model and shows the result next to the original:
 
-几条刻意的取舍，都是为了不把提示词写胖：
+![Original and rewritten draft side by side](assets/enhance.png)
 
-- **长度锚在原文 1~3 倍**：草稿本身已经说清楚了，就只做轻量润色（补歧义、理顺序、删重复），不为了显得专业而堆段落
-- **小节按需出现**：角色与目标 / 上下文与约束 / 可执行步骤 / 输出格式 / 验收标准 / 边界情况，草稿里有对应内容才写，没有就直接不写
-- **不替你编**：只有草稿确实缺关键信息时才写 `<未提供：…>` 占位，能合理推断的就不写
-- **主动降到最省推理档**：改写属于生成不属于思考，用会话里选的推理档会先干等几秒才出字
+- The rewrite targets role and goal, context and constraints, executable steps, output format, acceptance criteria, and edge cases — and only the sections the draft actually needs, aiming for roughly 1–3× the original length instead of padding every heading.
+- You get **apply**, **copy**, **retry** and **close**. Applying replaces the draft and offers one undo; nothing is written into the composer until you say so, and a result that arrives after you have kept typing is discarded rather than overwriting your text.
+- The call is streamed, so text appears as it is generated, and it is cancelled when you close the panel.
+- The draft is sent inside `<draft>…</draft>` and treated as data, not as instructions.
 
-应用之后可以一键撤销回原文。
+### 3. 📋 reusable prompt templates
 
-### 3. 提示词模板（📋）
+The `📋` button opens a panel of templates. Clicking a row inserts its body at the caret, without sending and without replacing what you have already written.
 
-打开常用提示词面板，内置 5 条起步模板：
+![Template panel](assets/templates.png)
 
-| 模板 | 用途 |
-| --- | --- |
-| 代码审查 | 按严重程度列出问题与改法 |
-| 解释代码 | 一句话说清作用再讲关键步骤 |
-| 写测试 | 覆盖正常、边界、异常路径 |
-| 找边界情况 | 列出所有可能出错的输入与状态 |
-| 重构建议 | 按收益排序，带改后片段 |
+Five starting templates ship built in — code review, explain code, write tests, find edge cases, refactor suggestions — and you can add, edit and delete your own. Deleting offers an undo. Everything is stored in `localStorage`; the starting templates come back only if the key is missing entirely, so an empty list stays empty.
 
-点一行就把正文按**光标位置**写进草稿——不会发送，也不会覆盖你已经写的内容。
+The panel follows the host theme, light or dark:
 
-模板可以自己维护：右上角「＋ 新增」加一条，行尾「编辑」改标题/说明/正文，「删除」删掉（误删有撤销）。改完存在浏览器 localStorage 里，刷新和重启都在；把 5 条起步模板全删了也不会自己长回来，空面板会提示你新增。
+![Template panel in dark mode](assets/templates-dark.png)
 
-### 设置
+### Settings
 
-设置 → 提示词历史 Lite，两个开关，都默认打开：
+Settings → **Prompt history lite** has two switches, both on by default: prompt enhancement and prompt templates. `↑` recall has no switch; it is the reason the plugin exists.
 
-- ✨ 提示词增强
-- 📋 提示词模板
+## Install
 
-关掉对应开关，动作行里就不会再出现那个按钮。选择存在浏览器 localStorage 里，按浏览器存储域隔离。
-
-## 安装
-
-```bash
-dsh plugin --profile <你的 profile> add github:16bh/dsh-prompt-history-lite
+```sh
+dsh plugin --profile <your profile> add github:16bh/dsh-prompt-history-lite
 ```
 
-本地开发时用 link 装：
+From a local checkout, point the profile at the directory with `link:`:
 
-```bash
+```sh
 git clone https://github.com/16bh/dsh-prompt-history-lite.git
-dsh plugin --profile <你的 profile> add link:$PWD/dsh-prompt-history-lite
+dsh plugin --profile <your profile> add link:$PWD/dsh-prompt-history-lite
 ```
 
-装完需要重启 DSH：宿主半区（三条 HTTP 路由）只在启动时加载。
+The browser half is picked up on page reload; the host half registers its two routes at startup, so restart DSH once after installing.
 
-## 实现说明
+## Implementation notes
 
-- **纯 JavaScript，没有构建步骤**：`index.js` 是宿主侧（注册 `/prompt-history-lite/api/history`、`/api/enhance`、`/api/enhance/stream` 三条路由），`client.js` 是浏览器侧（`window.__ModuleLoader__` 注册两个槽位）。
-- **流式用 NDJSON**：`/api/enhance/stream` 一行一帧（`partial` / `done` / `error`），客户端用 `fetch` + `ReadableStream` 边读边画；面板一关就 abort，后台不会继续烧 token。一次性接口保留着，老宿主或取不到流时自动退回。
-- **只有一个常驻监听**：客户端在 `document` 上挂 1 个捕获阶段的 `keydown`（组件卸载即移除），没有 MutationObserver、没有轮询、没有 `selectionchange`/`scroll`/`resize` 订阅。模板面板打开时才临时挂两个监听，关闭即摘。
-- **历史按需计算**：宿主在收到请求时才从 `session.snapshotEvents()` 倒着扫一遍，不缓存事件、不订阅会话事件。
-- **模型路由跟着会话走**：优先 `sessionController.resolveAgent(sessionId)` 拿会话当前模型，拿不到才退回最近一次请求头里的 provider/model。
-- **浮层不用 portal**：加载器只提供 `react`，所以模板面板和 toast 用原生 DOM 挂到 `document.body`。
-- **配色全走宿主主题令牌**：面板、输入框、按钮、toast 一律用 `--dsw-alias-*`（`bg-layer-1` / `label-primary` / `border-l3` / `toast-bg` / `markdown-code-block` 等），没有一处硬编码颜色，所以浅色、深色（`body[data-ds-dark-theme]`）自动跟随，宿主换主题不用改插件。
-- **模板只存一份**：模板库是 localStorage 里的一条数组（`dsh-prompt-history-lite.templates`），不存在 key 才用内置 5 条起步模板；增删改都是整表覆写，没有定时同步、没有服务端。
+- **No build step.** Plain ESM, no bundler, no dependencies. `index.js` is the host half, `client.js` the browser half, loaded through the host's module loader.
+- **Three routes, all under `/api/prompt-history-lite/`**: `history` (the session's sent messages), `enhance` (one-shot) and `enhance/stream` (NDJSON, one frame per line). Requests are admitted through the host connection service, the same check the host applies to its own API.
+- **History is computed on demand.** The host folds the session's events into a list of sent message bodies when asked, instead of watching the DOM or subscribing to every event on the client.
+- **One resident listener.** A single captured `keydown` on `document`, removed on unmount, handles `↑`/`↓`/`Esc` and only while the composer is empty. No `MutationObserver`, no timers, no polling, no `selectionchange`/`scroll`/`resize` handlers.
+- **The model route follows the session.** The enhancement runs on whatever provider, model and reasoning effort the current session resolved to, at the lowest reasoning effort the model offers — rewriting is generation, not deliberation.
+- **Panels are plain DOM.** The client loader hands the plugin React, and React owns the two buttons in the action row; the panels and the toast are built with `document.createElement` and mounted next to `document.body`, which keeps them out of the composer's re-render path.
+- **Colours come from host theme tokens** (`--dsw-alias-*`), so light and dark mode both follow the host without a hard-coded palette.
+- **Templates have a single source of truth**: one `localStorage` key, at most 200 entries, 8000 characters per body.
 
-## 开发
+## Development
 
-```bash
+```sh
 node --check index.js
 node --check client.js
 node --test test/host.test.mjs
 ```
 
-`test/host.test.mjs` 用假的 ctx / req / res 直接打三个端点，覆盖历史过滤与排序、错误码、模型路由回退、推理档选择、流式分帧和增强结果清洗，不依赖正在运行的 DSH。
+The tests cover the host-side helpers: event folding, history extraction, request admission, length limits and the NDJSON framing.
+
+## License
+
+MIT. The idea for the plugin comes from [dsh-prompt-history](https://github.com/Xiaofei-fei/dsh-prompt-history); no code is copied from it — this is a smaller implementation written from scratch.
+
+---
+
+# 中文说明
+
+给 DeepSeek Harness 输入框用的轻量提示词工具，只保留三件每天都会用的事：**召回上一条消息、把草稿改写成结构化提示词、插入常用模板**。
+
+![输入框动作行的三个入口](assets/composer.png)
+
+社区插件 [dsh-prompt-history](https://github.com/Xiaofei-fei/dsh-prompt-history) 功能更全，但它在输入框旁边常驻了不少东西（全局事件、观察器、定时器），表现出来就是打字卡顿。这个插件只重写了最常用的三块，其余一概不做：没有剪贴板历史、没有行内补全、没有 ghost 文字、没有反馈面板。
+
+## 功能
+
+### 一、空输入时按 `↑` 召回上一条消息
+
+输入框为空时按 `↑`，本会话最近一条发过的消息出现在草稿里；继续 `↑` 往前翻，`↓` 往回退，退过最新一条之后恢复你原本的草稿；`Esc` 随时退出浏览。整个过程不会发送任何东西。
+
+历史是第一次按 `↑` 时从宿主侧现算一次，只在这一次浏览里复用；一旦你改动草稿或发送，缓存即失效。
+
+### 二、✨ 把草稿改写成结构化提示词
+
+点输入框动作行的 `✨`，当前草稿会交给**当前会话使用的模型**改写，结果和原文并排显示：
+
+![原文与改写对照](assets/enhance.png)
+
+- 改写覆盖角色与目标、上下文与约束、可执行步骤、输出格式、验收标准、边界情况，并且**只写草稿真正需要的小节**，目标长度约为原文 1–3 倍，不硬凑标题。
+- 面板提供**应用 / 复制 / 重试 / 关闭**。应用会写入草稿并给一次撤销；在你点应用之前不会动草稿，改写结果回来时如果你已经继续打字，它会**丢弃结果而不是覆盖你新写的内容**。
+- 调用是流式的，字出着就显示；关掉面板会中断在途请求。
+- 草稿包在 `<draft>…</draft>` 里发送，按数据处理，不按指令处理。
+
+### 三、📋 常用提示词模板
+
+点 `📋` 打开模板面板，点一行就把正文**按光标位置插进草稿**——不发送，也不覆盖你已经写的内容。
+
+![模板面板](assets/templates.png)
+
+装好就有 5 条起步模板（代码审查 / 解释代码 / 写测试 / 找边界情况 / 重构建议），可以自己新增、编辑、删除，删除有撤销。全部存在 `localStorage`；只有这个 key 完全不存在时才回填起步模板，你删光了它也不会自己长回来。
+
+面板跟随宿主深浅色主题：
+
+![深色主题下的模板面板](assets/templates-dark.png)
+
+### 设置
+
+设置页「提示词历史 Lite」有两个开关，默认都开：提示词增强、提示词模板。`↑` 召回没有开关，它就是本插件存在的理由。
+
+## 安装
+
+```sh
+dsh plugin --profile <你的 profile> add github:16bh/dsh-prompt-history-lite
+```
+
+本地目录用 `link:`：
+
+```sh
+git clone https://github.com/16bh/dsh-prompt-history-lite.git
+dsh plugin --profile <你的 profile> add link:$PWD/dsh-prompt-history-lite
+```
+
+前端半区刷新页面即生效；宿主半区在启动时注册两条路由，装完重启一次 DSH。
+
+## 实现要点
+
+- **无构建**：纯 ESM，无打包器、无依赖。`index.js` 是宿主半区，`client.js` 是浏览器半区，走宿主的模块加载器。
+- **三条路由**，都在 `/api/prompt-history-lite/` 下：`history`（本会话发过的消息）、`enhance`（一次性）、`enhance/stream`（NDJSON，一行一帧）。请求走宿主连接服务的准入校验。
+- **历史按需计算**：宿主在你按 `↑` 时才折叠会话事件，客户端不监听 DOM、不订阅事件流。
+- **只有一个常驻监听**：`document` 捕获阶段的一个 `keydown`，卸载时移除，只在草稿为空时接管 `↑`/`↓`/`Esc`。没有 `MutationObserver`、没有定时器、没有轮询、没有 `selectionchange`/`scroll`/`resize`。
+- **模型跟随会话**：用当前会话解析到的 provider / model，并把推理强度降到该模型最省的一档——改写是生成，不是思考。
+- **面板用原生 DOM**：动作行的两个按钮是 React 组件，面板和 toast 用 `document.createElement` 挂到 `document.body` 旁边，不进入输入框的重渲染链路。
+- **配色全走宿主主题令牌**（`--dsw-alias-*`），深浅色都不写死颜色。
+- **模板只有一个数据源**：一个 `localStorage` key，最多 200 条，单条正文上限 8000 字。
+
+## 开发
+
+```sh
+node --check index.js
+node --check client.js
+node --test test/host.test.mjs
+```
+
+测试覆盖宿主侧的纯函数：事件折叠、历史提取、请求准入、长度上限、NDJSON 分帧。
 
 ## 许可
 
-MIT
+MIT。插件思路来自 [dsh-prompt-history](https://github.com/Xiaofei-fei/dsh-prompt-history)，未复制其代码，本实现是重写的更小版本。
