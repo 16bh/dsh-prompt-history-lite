@@ -9,6 +9,7 @@ import { apply } from '../index.js'
 
 const HISTORY = '/prompt-history-lite/api/history'
 const ENHANCE = '/prompt-history-lite/api/enhance'
+const ENHANCE_STREAM = '/prompt-history-lite/api/enhance/stream'
 
 function userMessage(text, kind = 'user') {
   return {
@@ -86,7 +87,8 @@ function fakeRes() {
   const done = new Promise((resolve) => {
     settle = resolve
   })
-  return {
+  const res = new EventEmitter()
+  return Object.assign(res, {
     statusCode: 0,
     headers: {},
     payload: '',
@@ -94,11 +96,16 @@ function fakeRes() {
     setHeader(name, value) {
       this.headers[name] = value
     },
+    write(text) {
+      this.payload += text
+      return true
+    },
     end(text) {
-      this.payload = text
+      if (text !== undefined) this.payload += text
+      this.writableEnded = true
       settle()
     },
-  }
+  })
 }
 
 // 路由处理器是 async 的，但注册时返回 void，所以这里等 res.end 落地再断言。
@@ -157,8 +164,13 @@ test('增强：优先用会话 agent 的实时模型，结果去掉代码围栏'
   assert.equal(result.body.value.text, '## 角色与目标\n改写结果')
   assert.equal(seen[0].provider, 'bitto')
   assert.equal(seen[0].model, 'deepseek-v4.1-flash')
-  assert.equal(seen[0].reasoningEffort, 'high')
-  assert.equal(seen[0].messages[0].content[0].text, '帮我看看这段代码')
+  // 改写是生成不是推理：会话里选的推理档不再沿用，拿不到档位就不传（适配器默认）
+  assert.equal(seen[0].reasoningEffort, undefined)
+  // 草稿包在 <draft> 里当数据处理，避免被当成指令执行
+  assert.equal(
+    seen[0].messages[0].content[0].text,
+    '把 <draft> 里的草稿改写一次，只输出改写后的正文。\n<draft>\n帮我看看这段代码\n</draft>',
+  )
 })
 
 test('增强：agent 拿不到时退回请求头里的 provider/model', async () => {
@@ -215,3 +227,61 @@ test('增强：模型报错返回 502 并带上原因', async () => {
   assert.equal(result.status, 502)
   assert.match(result.body.error.message, /上游 401/)
 })
+test('增强：有档位信息时主动挑最省的推理档', async () => {
+  const seen = []
+  const llm = {
+    resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'minimal' }, { id: 'high' }] } }),
+    async *stream(options) {
+      seen.push(options)
+      yield { type: 'text-delta', index: 0, text: 'ok' }
+    },
+  }
+  const sessionController = {
+    resolveAgent: async () => ({ agent: { model: { current: () => ({ provider: 'bitto', model: 'm', reasoningEffort: 'high' }) } } }),
+  }
+  const routes = fakeCtx({ session: fakeSession([]), llm, sessionController })
+  const result = await call(routes, 'POST', ENHANCE, '', JSON.stringify({ sessionId: 's1', draft: 'x' }))
+  assert.equal(result.status, 200)
+  assert.equal(seen[0].reasoningEffort, 'minimal')
+})
+
+test('流式：逐帧返回 partial，最后一帧是完整的 done', async () => {
+  const llm = {
+    async *stream() {
+      yield { type: 'text-delta', index: 0, text: 'A'.repeat(30) }
+      yield { type: 'text-delta', index: 0, text: 'B'.repeat(30) }
+    },
+  }
+  const sessionController = {
+    resolveAgent: async () => ({ agent: { model: { current: () => ({ provider: 'p', model: 'm' }) } } }),
+  }
+  const routes = fakeCtx({ session: fakeSession([]), llm, sessionController })
+  const res = fakeRes()
+  routes.get(ENHANCE_STREAM)(fakeReq('POST', ENHANCE_STREAM, JSON.stringify({ sessionId: 's1', draft: 'x' })), res)
+  await res.done
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.headers['content-type'], 'application/x-ndjson; charset=utf-8')
+  const frames = res.payload.trim().split('\n').map((line) => JSON.parse(line))
+  assert.deepEqual(frames.slice(0, -1).map((frame) => frame.type), ['partial', 'partial'])
+  assert.equal(frames.at(-1).type, 'done')
+  assert.equal(frames.at(-1).text, 'A'.repeat(30) + 'B'.repeat(30))
+})
+
+test('流式：模型报错时用 error 帧收尾', async () => {
+  const llm = {
+    async *stream() {
+      throw new Error('上游 401')
+    },
+  }
+  const sessionController = {
+    resolveAgent: async () => ({ agent: { model: { current: () => ({ provider: 'p', model: 'm' }) } } }),
+  }
+  const routes = fakeCtx({ session: fakeSession([]), llm, sessionController })
+  const res = fakeRes()
+  routes.get(ENHANCE_STREAM)(fakeReq('POST', ENHANCE_STREAM, JSON.stringify({ sessionId: 's1', draft: 'x' })), res)
+  await res.done
+  const frames = res.payload.trim().split('\n').map((line) => JSON.parse(line))
+  assert.equal(frames.at(-1).type, 'error')
+  assert.match(frames.at(-1).message, /401/)
+})
+

@@ -17,17 +17,18 @@ DeepSeek Harness 输入框的**轻量**提示词小工具：历史召回、提�
 
 ### 2. 提示词增强（✨）
 
-把当前草稿改写成结构化提示词，用**当前会话正在用的模型**，不额外走一份全局默认配置：
+把当前草稿改写成更清楚、更可执行的提示词，用**当前会话正在用的模型**，不额外走一份全局默认配置。
 
-```
-## 角色与目标
-## 上下文与约束
-## 可执行步骤
-## 输出格式
-## 验收标准
-```
+结果**流式**写进一个原文/改写对比面板，边写边看，写完由你点「应用」才进草稿——不点就不动你的输入框，也可以先「复制」或「重试」。
 
-草稿里没说清楚的地方会写成 `<未提供：…>` 占位，而不是替你编。改写完成后可以一键撤销回原文。
+几条刻意的取舍，都是为了不把提示词写胖：
+
+- **长度锚在原文 1~3 倍**：草稿本身已经说清楚了，就只做轻量润色（补歧义、理顺序、删重复），不为了显得专业而堆段落
+- **小节按需出现**：角色与目标 / 上下文与约束 / 可执行步骤 / 输出格式 / 验收标准 / 边界情况，草稿里有对应内容才写，没有就直接不写
+- **不替你编**：只有草稿确实缺关键信息时才写 `<未提供：…>` 占位，能合理推断的就不写
+- **主动降到最省推理档**：改写属于生成不属于思考，用会话里选的推理档会先干等几秒才出字
+
+应用之后可以一键撤销回原文。
 
 ### 3. 提示词模板（📋）
 
@@ -67,11 +68,12 @@ git clone https://github.com/16bh/dsh-prompt-history-lite.git
 dsh plugin --profile <你的 profile> add link:$PWD/dsh-prompt-history-lite
 ```
 
-装完需要重启 DSH：宿主半区（两条 HTTP 路由）只在启动时加载。
+装完需要重启 DSH：宿主半区（三条 HTTP 路由）只在启动时加载。
 
 ## 实现说明
 
-- **纯 JavaScript，没有构建步骤**：`index.js` 是宿主侧（注册 `/prompt-history-lite/api/history` 和 `/prompt-history-lite/api/enhance` 两条路由），`client.js` 是浏览器侧（`window.__ModuleLoader__` 注册两个槽位）。
+- **纯 JavaScript，没有构建步骤**：`index.js` 是宿主侧（注册 `/prompt-history-lite/api/history`、`/api/enhance`、`/api/enhance/stream` 三条路由），`client.js` 是浏览器侧（`window.__ModuleLoader__` 注册两个槽位）。
+- **流式用 NDJSON**：`/api/enhance/stream` 一行一帧（`partial` / `done` / `error`），客户端用 `fetch` + `ReadableStream` 边读边画；面板一关就 abort，后台不会继续烧 token。一次性接口保留着，老宿主或取不到流时自动退回。
 - **只有一个常驻监听**：客户端在 `document` 上挂 1 个捕获阶段的 `keydown`（组件卸载即移除），没有 MutationObserver、没有轮询、没有 `selectionchange`/`scroll`/`resize` 订阅。模板面板打开时才临时挂两个监听，关闭即摘。
 - **历史按需计算**：宿主在收到请求时才从 `session.snapshotEvents()` 倒着扫一遍，不缓存事件、不订阅会话事件。
 - **模型路由跟着会话走**：优先 `sessionController.resolveAgent(sessionId)` 拿会话当前模型，拿不到才退回最近一次请求头里的 provider/model。
@@ -86,7 +88,7 @@ node --check client.js
 node --test test/host.test.mjs
 ```
 
-`test/host.test.mjs` 用假的 ctx / req / res 直接打两个端点，覆盖历史过滤与排序、错误码、模型路由回退和增强结果清洗，不依赖正在运行的 DSH。
+`test/host.test.mjs` 用假的 ctx / req / res 直接打三个端点，覆盖历史过滤与排序、错误码、模型路由回退、推理档选择、流式分帧和增强结果清洗，不依赖正在运行的 DSH。
 
 ## 许可
 

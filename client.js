@@ -3,7 +3,8 @@
  *
  * 只做三件事：
  *   1. 空输入时按 ↑ 召回上一条发送过的消息（宿主现算，本页首次按 ↑ 时拉一次，浏览结束失效）
- *   2. 输入框动作行的 ✨：调宿主用当前会话模型把草稿改写成结构化提示词
+ *   2. 输入框动作行的 ✨：调宿主用当前会话模型把草稿改写得更短更准，
+ *      流式写进原文/改写对比面板，由用户点「应用」才进草稿
  *   3. 输入框动作行的 📋：常用提示词面板，点一行按光标位置写进草稿，模板可增删改（localStorage）
  *
  * 性能约束（上游 dsh-prompt-history 卡顿的根因就是这些常驻监听）：
@@ -20,6 +21,7 @@ window.__ModuleLoader__.load({
 
     const HISTORY_ENDPOINT = 'prompt-history-lite/api/history'
     const ENHANCE_ENDPOINT = 'prompt-history-lite/api/enhance'
+    const ENHANCE_STREAM_ENDPOINT = 'prompt-history-lite/api/enhance/stream'
     const PREFS_KEY = 'dsh-prompt-history-lite.prefs'
     const STYLE_ID = 'dsh-prompt-history-lite-style'
     const MAX_DRAFT_CHARS = 12000
@@ -338,6 +340,228 @@ window.__ModuleLoader__.load({
     /* ✨ 提示词增强                                                     */
     /* ---------------------------------------------------------------- */
 
+    // 流式一帧一行 NDJSON：partial 是已经写出来的部分，最后一帧一定是 done 或 error
+    function parseFrame(line) {
+      const text = line.trim()
+      if (text === '') return null
+      try {
+        const frame = JSON.parse(text)
+        if (frame === null || typeof frame !== 'object') return null
+        return frame
+      } catch (error) {
+        return null
+      }
+    }
+
+    /**
+     * 边读边画：每收到一帧 partial 就把累计文本交给面板。
+     * 返回 undefined 表示这条连接给不了流（老宿主），调用方退回一次性接口。
+     */
+    async function readEnhanceStream(response, onPartial) {
+      const body = response.body
+      if (body === null || body === undefined || typeof body.getReader !== 'function') return undefined
+      const reader = body.getReader()
+      const decoder = new TextDecoder()
+      const result = { text: '', error: '' }
+      let buffer = ''
+      try {
+        for (;;) {
+          const chunk = await reader.read()
+          if (chunk.done === true) break
+          buffer += decoder.decode(chunk.value, { stream: true })
+          let at = buffer.indexOf('\n')
+          while (at !== -1) {
+            const frame = parseFrame(buffer.slice(0, at))
+            buffer = buffer.slice(at + 1)
+            at = buffer.indexOf('\n')
+            if (frame === null) continue
+            if (frame.type === 'partial' && typeof frame.text === 'string') {
+              onPartial(frame.text)
+            } else if (frame.type === 'done') {
+              result.text = typeof frame.text === 'string' ? frame.text : ''
+            } else if (frame.type === 'error') {
+              result.error = typeof frame.message === 'string' && frame.message !== '' ? frame.message : '改写失败'
+            }
+          }
+        }
+      } finally {
+        try {
+          reader.releaseLock()
+        } catch (error) {
+          /* 已经结束 */
+        }
+      }
+      return result
+    }
+
+    function writeClipboard(text) {
+      try {
+        if (navigator.clipboard !== undefined && typeof navigator.clipboard.writeText === 'function') {
+          return navigator.clipboard.writeText(text).then(function () {
+            return true
+          }, function () {
+            return false
+          })
+        }
+      } catch (error) {
+        /* 落到下面的失败返回 */
+      }
+      return Promise.resolve(false)
+    }
+
+    function enhanceColumn(title, text) {
+      const root = document.createElement('div')
+      root.className = 'dsh-phl-enh-col'
+      const label = document.createElement('span')
+      label.className = 'dsh-phl-enh-col-title'
+      label.textContent = title
+      const body = document.createElement('pre')
+      body.className = 'dsh-phl-enh-text'
+      body.textContent = text
+      root.appendChild(label)
+      root.appendChild(body)
+      return {
+        root: root,
+        text: function () {
+          return body.textContent
+        },
+        set: function (next) {
+          body.textContent = next
+        },
+      }
+    }
+
+    /** 贴着输入框上方居中摆，宽度跟输入框一致但不超过 760。 */
+    function placePanel(panel) {
+      let rect = null
+      try {
+        const card = document.querySelector(COMPOSER_CARD)
+        rect = card === null ? null : card.getBoundingClientRect()
+      } catch (error) {
+        rect = null
+      }
+      const width = Math.min(760, Math.max(320, rect === null ? 720 : Math.round(rect.width)))
+      const bottom = rect === null ? 160 : Math.max(24, Math.round(window.innerHeight - rect.top) + 8)
+      panel.style.width = width + 'px'
+      panel.style.left = '50%'
+      panel.style.bottom = bottom + 'px'
+      panel.style.transform = 'translateX(-50%)'
+    }
+
+    /**
+     * 改写面板：左边原文、右边边流边写，写完了由用户点「应用」才进草稿。
+     * 用原生 DOM 而不是 React：流式期间每帧都要改文本，走 React 会连带重渲染整行动作按钮。
+     */
+    function openEnhancePanel(original, handlers) {
+      const panel = document.createElement('div')
+      panel.className = 'dsh-phl-enh'
+      panel.setAttribute('role', 'dialog')
+      panel.setAttribute('aria-label', '提示词改写')
+
+      const head = document.createElement('div')
+      head.className = 'dsh-phl-enh-head'
+      const title = document.createElement('span')
+      title.textContent = '提示词改写'
+      const status = document.createElement('span')
+      status.className = 'dsh-phl-enh-status'
+      status.textContent = '正在改写…'
+      head.appendChild(title)
+      head.appendChild(status)
+
+      const cols = document.createElement('div')
+      cols.className = 'dsh-phl-enh-cols'
+      const source = enhanceColumn('原文', original)
+      const target = enhanceColumn('改写', '')
+      cols.appendChild(source.root)
+      cols.appendChild(target.root)
+
+      const foot = document.createElement('div')
+      foot.className = 'dsh-phl-enh-foot'
+      const hint = document.createElement('span')
+      hint.className = 'dsh-phl-enh-hint'
+      hint.textContent = '不会自动写进草稿'
+
+      function plainButton(label, className, onClick) {
+        const button = document.createElement('button')
+        button.type = 'button'
+        button.className = className
+        button.textContent = label
+        button.addEventListener('mousedown', function (event) {
+          event.preventDefault()
+        })
+        button.addEventListener('click', function (event) {
+          event.preventDefault()
+          onClick()
+        })
+        return button
+      }
+
+      const copyButton = plainButton('复制', 'dsh-phl-tool', function () {
+        const text = target.text()
+        if (text === '') return
+        void writeClipboard(text).then(function (ok) {
+          toast(ok ? '已复制改写结果' : '复制失败，请手动选中复制')
+        })
+      })
+      copyButton.disabled = true
+      const retryButton = plainButton('重试', 'dsh-phl-tool', function () {
+        handlers.retry()
+      })
+      const closeButton = plainButton('关闭', 'dsh-phl-tool', function () {
+        handlers.close()
+      })
+      const applyButton = plainButton('应用', 'dsh-phl-primary', function () {
+        const text = target.text()
+        if (text === '') return
+        handlers.apply(text)
+      })
+      applyButton.disabled = true
+
+      foot.appendChild(hint)
+      foot.appendChild(copyButton)
+      foot.appendChild(retryButton)
+      foot.appendChild(applyButton)
+      foot.appendChild(closeButton)
+
+      panel.appendChild(head)
+      panel.appendChild(cols)
+      panel.appendChild(foot)
+      document.body.appendChild(panel)
+      placePanel(panel)
+
+      // 面板开着的时候才挂 Esc，关掉就摘
+      function onKeyDown(event) {
+        if (event.key !== 'Escape' || event.isComposing === true) return
+        event.preventDefault()
+        event.stopPropagation()
+        handlers.close()
+      }
+      document.addEventListener('keydown', onKeyDown, true)
+
+      return {
+        setPartial: function (text) {
+          target.set(text)
+          status.textContent = '改写中…'
+        },
+        done: function (text) {
+          target.set(text)
+          status.textContent = '改写完成'
+          hint.textContent = '点「应用」写进草稿，或先复制'
+          applyButton.disabled = false
+          copyButton.disabled = false
+        },
+        fail: function (message) {
+          status.textContent = message
+          applyButton.disabled = true
+          copyButton.disabled = target.text() === ''
+        },
+        destroy: function () {
+          document.removeEventListener('keydown', onKeyDown, true)
+          if (panel.parentNode !== null) panel.parentNode.removeChild(panel)
+        },
+      }
+    }
+
     function EnhanceButton(props) {
       const [busy, setBusy] = useState(false)
       const draftRef = useRef(props.draft)
@@ -347,16 +571,24 @@ window.__ModuleLoader__.load({
       const busyRef = useRef(false)
       const aliveRef = useRef(true)
       const abortRef = useRef(null)
+      const panelRef = useRef(null)
       draftRef.current = props.draft
       phaseRef.current = props.phase
       actionsRef.current = props.inputActions
       sessionRef.current = props.sessionId
 
-      // 卸载就掐掉在途请求，别让回调再回来碰已经没了的输入框
+      function closePanel() {
+        const open = panelRef.current
+        panelRef.current = null
+        if (open !== null) open.destroy()
+      }
+
+      // 卸载就掐掉在途请求、收掉面板，别让回调再回来碰已经没了的输入框
       useEffect(function () {
         aliveRef.current = true
         return function () {
           aliveRef.current = false
+          closePanel()
           const inflight = abortRef.current
           abortRef.current = null
           if (inflight !== null && typeof inflight.abort === 'function') inflight.abort()
@@ -377,52 +609,42 @@ window.__ModuleLoader__.load({
         const phase = phaseRef.current
         if (phase === 'submitting' || phase === 'sending') return
 
-        // 请求可能跑几十秒，期间用户会继续打字甚至会话都换了；
-        // 记下发起时的会话与草稿，回来对不上就不许覆盖
+        // 改写可能跑几十秒，期间用户会继续打字甚至换会话；
+        // 记下发起时的会话与草稿，回来对不上就不许写进草稿
         const sessionId = sessionRef.current
         const controller = typeof AbortController === 'function' ? new AbortController() : null
         abortRef.current = controller
-
         busyRef.current = true
         setBusy(true)
-        try {
-          const response = await fetch(endpoint(ENHANCE_ENDPOINT), {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionId: sessionId, draft: text }),
-            ...(controller === null ? {} : { signal: controller.signal }),
-          })
-          const payload = await response.json().catch(function () {
-            return null
-          })
-          if (payload === null || payload.ok !== true) {
-            toast(failureText(payload, response))
-            return
-          }
-          const value = payload.value
-          const rewritten = value !== null && typeof value === 'object' && typeof value.text === 'string' ? value.text : ''
-          if (rewritten === '') {
-            toast('模型没有返回内容，请重试')
-            return
-          }
+        closePanel()
+
+        function settle() {
+          if (controller !== null && abortRef.current === controller) abortRef.current = null
+          busyRef.current = false
+          if (aliveRef.current !== false) setBusy(false)
+        }
+
+        function applyResult(value) {
           if (aliveRef.current === false) return
-          if (sessionRef.current !== sessionId || draftRef.current !== text) {
-            toast('草稿已经变了，没有覆盖；需要的话再点一次 ✨')
-            return
-          }
           const actions = actionsRef.current
           if (actions === null || actions === undefined || typeof actions.setDraft !== 'function') {
             toast('输入框当前不可写，请重试')
             return
           }
-          actions.setDraft(rewritten)
+          if (sessionRef.current !== sessionId || draftRef.current !== text) {
+            toast('草稿已经变了，没有覆盖；需要的话再点一次 ✨')
+            closePanel()
+            return
+          }
+          actions.setDraft(value)
           focusEditor()
-          toast('已改写为结构化提示词', {
+          closePanel()
+          toast('已应用改写', {
             label: '撤销',
             run: function () {
               if (aliveRef.current === false) return
-              // 改写完用户又编辑过，撤销会把新写的内容也吞掉
-              if (draftRef.current !== rewritten) {
+              // 应用之后用户又编辑过，撤销会把新写的内容也吞掉
+              if (draftRef.current !== value) {
                 toast('草稿已经改过，没有撤销')
                 return
               }
@@ -433,14 +655,83 @@ window.__ModuleLoader__.load({
               }
             },
           })
+        }
+
+        async function fetchOnce() {
+          const response = await fetch(endpoint(ENHANCE_ENDPOINT), {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId: sessionId, draft: text }),
+            ...(controller === null ? {} : { signal: controller.signal }),
+          })
+          const payload = await response.json().catch(function () {
+            return null
+          })
+          if (payload === null || payload.ok !== true) return { error: failureText(payload, response), text: '' }
+          const value = payload.value
+          const rewritten = value !== null && typeof value === 'object' && typeof value.text === 'string' ? value.text : ''
+          return rewritten === '' ? { error: '模型没有返回内容，请重试', text: '' } : { error: '', text: rewritten }
+        }
+
+        const panel = openEnhancePanel(text, {
+          apply: applyResult,
+          retry: function () {
+            void run()
+          },
+          close: function () {
+            closePanel()
+            // 关面板就把在途的模型调用一起掐掉，别让它在后台白白烧 token
+            if (controller !== null && controller.signal.aborted !== true) controller.abort()
+          },
+        })
+        panelRef.current = panel
+
+        try {
+          const response = await fetch(endpoint(ENHANCE_STREAM_ENDPOINT), {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId: sessionId, draft: text }),
+            ...(controller === null ? {} : { signal: controller.signal }),
+          })
+          if (response.ok !== true) {
+            // 老宿主没有流式路由：退回一次性接口
+            if (response.status === 404) {
+              const fallback = await fetchOnce()
+              if (aliveRef.current === false) return
+              if (fallback.error !== '') panel.fail(fallback.error)
+              else panel.done(fallback.text)
+              return
+            }
+            const payload = await response.json().catch(function () {
+              return null
+            })
+            panel.fail(failureText(payload, response))
+            return
+          }
+          const streamed = await readEnhanceStream(response, panel.setPartial)
+          if (aliveRef.current === false) return
+          if (streamed === undefined) {
+            const fallback = await fetchOnce()
+            if (aliveRef.current === false) return
+            if (fallback.error !== '') panel.fail(fallback.error)
+            else panel.done(fallback.text)
+            return
+          }
+          if (streamed.error !== '') {
+            panel.fail(streamed.error)
+            return
+          }
+          if (streamed.text === '') {
+            panel.fail('模型没有返回内容，请重试')
+            return
+          }
+          panel.done(streamed.text)
         } catch (error) {
           if (aliveRef.current === false) return
           if (controller !== null && controller.signal.aborted === true) return
-          toast('改写失败：' + messageOf(error))
+          panel.fail('改写失败：' + messageOf(error))
         } finally {
-          if (controller !== null && abortRef.current === controller) abortRef.current = null
-          busyRef.current = false
-          if (aliveRef.current !== false) setBusy(false)
+          settle()
         }
       }, [])
 
@@ -448,7 +739,7 @@ window.__ModuleLoader__.load({
         type: 'button',
         className: 'dsh-phl-btn',
         'data-busy': busy ? 'true' : 'false',
-        title: busy ? '正在改写…' : '✨ 用当前会话模型把草稿改写成结构化提示词',
+        title: busy ? '正在改写…' : '✨ 用当前会话模型把草稿改写得更短更准',
         'aria-label': '提示词增强',
         disabled: busy,
         onMouseDown: function (event) {
@@ -972,7 +1263,7 @@ window.__ModuleLoader__.load({
         h('p', { className: 'dsh-phl-settings-note' },
           '空输入时按 ↑ 召回上一条发送过的消息；继续按 ↑ 更早，↓ 回到最新。'),
         option('enhance', '✨ 提示词增强',
-          '用当前会话的模型把草稿改写成结构化提示词：角色与目标、上下文与约束、可执行步骤、输出格式、验收标准。', prefs),
+          '用当前会话的模型把草稿改写成更短更准的提示词，流式写进原文/改写对比面板，点「应用」才进草稿。', prefs),
         option('templates', '📋 提示词模板',
           '在输入框动作行打开常用提示词面板。内置 5 条起步模板（代码审查 / 解释代码 / 写测试 / 找边界情况 / 重构建议），可以自己增删改。', prefs))
     }
@@ -1026,6 +1317,18 @@ window.__ModuleLoader__.load({
       '.dsh-phl-form-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px}',
       '.dsh-phl-primary{border:1px solid var(--dsw-alias-border-secondary,rgba(0,0,0,.14));border-radius:8px;padding:5px 12px;background:var(--dsw-alias-bg-layer-2,rgba(0,0,0,.06));color:var(--dsw-alias-label-primary,#111);font:inherit;font-size:12px;font-weight:600;cursor:pointer}',
       '.dsh-phl-primary:hover{background:var(--dsw-alias-bg-layer-3,rgba(0,0,0,.1))}',
+      '.dsh-phl-enh{position:fixed;z-index:2147483000;box-sizing:border-box;display:flex;flex-direction:column;gap:10px;max-height:min(60vh,520px);padding:12px;border-radius:12px;border:1px solid var(--dsw-alias-border-secondary,rgba(0,0,0,.1));background:var(--dsw-alias-bg-elevated,#fff);box-shadow:0 16px 40px rgba(0,0,0,.18);font-size:13px}',
+      '.dsh-phl-enh-head{display:flex;align-items:center;justify-content:space-between;gap:12px;font-weight:600;color:var(--dsw-alias-label-primary,#111)}',
+      '.dsh-phl-enh-status{font-weight:400;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a);text-align:right}',
+      '.dsh-phl-enh-cols{display:grid;grid-template-columns:1fr 1fr;gap:10px;min-height:0}',
+      '.dsh-phl-enh-col{display:flex;flex-direction:column;gap:4px;min-width:0;min-height:0}',
+      '.dsh-phl-enh-col-title{font-size:11px;font-weight:600;color:var(--dsw-alias-label-tertiary,#8a8a8a)}',
+      '.dsh-phl-enh-text{margin:0;flex:1 1 auto;min-height:60px;max-height:min(40vh,340px);overflow:auto;padding:8px 10px;border-radius:8px;background:var(--dsw-alias-bg-layer-2,rgba(0,0,0,.05));font:inherit;font-size:12px;line-height:1.55;white-space:pre-wrap;word-break:break-word;color:var(--dsw-alias-label-primary,#111)}',
+      '.dsh-phl-enh-foot{display:flex;align-items:center;justify-content:flex-end;gap:6px}',
+      '.dsh-phl-enh-hint{flex:1 1 auto;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a)}',
+      '@media (max-width:720px){.dsh-phl-enh-cols{grid-template-columns:1fr}}',
+      '.dsh-phl-primary:disabled{opacity:.45;cursor:default}',
+      '.dsh-phl-tool:disabled{opacity:.4;cursor:default;background:transparent}',
       '.dsh-phl-toast{position:fixed;left:50%;bottom:48px;z-index:2147483001;display:flex;align-items:center;gap:10px;max-width:min(560px,calc(100vw - 48px));padding:9px 14px;border-radius:10px;background:var(--dsw-alias-bg-inverse,#1f1f1f);color:var(--dsw-alias-label-inverse,#fff);box-shadow:0 10px 28px rgba(0,0,0,.22);font-size:13px;line-height:1.45;opacity:0;transform:translate(-50%,8px);pointer-events:none;transition:opacity .16s ease,transform .16s ease}',
       '.dsh-phl-toast.is-on{opacity:1;transform:translate(-50%,0);pointer-events:auto}',
       '.dsh-phl-toast-action{border:0;background:transparent;color:inherit;font:inherit;font-weight:600;text-decoration:underline;cursor:pointer;padding:0}',
