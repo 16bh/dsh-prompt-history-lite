@@ -325,6 +325,23 @@ window.__ModuleLoader__.load({
       return templatesCache
     }
 
+    // 面板可能开着很久，缓存随时会过期（agent 用 prompt_templates 改过、另一台机器同步过）。
+    // 每次改之前重拉一次，把操作应用到最新列表上，避免整表 PUT 把别人刚写的条目冲掉。
+    async function freshTemplates() {
+      if (templatesMode === 'host') {
+        try {
+          const remote = await fetchTemplates()
+          if (remote !== null) {
+            templatesCache = remote.templates
+            return templatesCache
+          }
+        } catch (error) {
+          /* 拉不到就用缓存，总比改不了强 */
+        }
+      }
+      return ensureTemplates()
+    }
+
     async function persistTemplates(next) {
       if (templatesMode === 'local') return writeLocalTemplates(next)
       templatesCache = await putTemplates(next)
@@ -334,7 +351,7 @@ window.__ModuleLoader__.load({
     async function saveTemplate(raw) {
       const item = cleanTemplate(raw)
       if (item === null) return null
-      const list = (await ensureTemplates()).slice()
+      const list = (await freshTemplates()).slice()
       const at = list.findIndex(function (one) {
         return one.id === item.id
       })
@@ -345,7 +362,7 @@ window.__ModuleLoader__.load({
     }
 
     async function removeTemplate(id) {
-      const list = (await ensureTemplates()).slice()
+      const list = (await freshTemplates()).slice()
       const at = list.findIndex(function (one) {
         return one.id === id
       })
@@ -355,7 +372,7 @@ window.__ModuleLoader__.load({
     }
 
     async function restoreTemplate(item, index) {
-      const list = (await ensureTemplates()).slice()
+      const list = (await freshTemplates()).slice()
       const at = Math.max(0, Math.min(index, list.length))
       list.splice(at, 0, item)
       await persistTemplates(list)
@@ -363,7 +380,7 @@ window.__ModuleLoader__.load({
 
     // 拖动排序：把 id 挪到 targetId 前/后。顺序就是文件里数组的顺序，所以整表写回去
     async function moveTemplate(id, targetId, placeAfter) {
-      const list = (await ensureTemplates()).slice()
+      const list = (await freshTemplates()).slice()
       const from = list.findIndex(function (one) {
         return one.id === id
       })
