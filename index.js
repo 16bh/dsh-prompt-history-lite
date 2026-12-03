@@ -324,12 +324,20 @@ function cleanTemplate(raw) {
   }
 }
 
+/**
+ * 清洗整库。重复 id 只保留最靠前的一条：文件由两台机器经 git 同步，
+ * 冲突合并后可能出现同 id 两条，留着会让面板的编辑/删除打到错误的行。
+ */
 function cleanTemplates(raw) {
   if (!Array.isArray(raw)) return []
   const list = []
+  const seen = new Set()
   for (const item of raw.slice(0, MAX_TEMPLATES)) {
     const clean = cleanTemplate(item)
-    if (clean !== null) list.push(clean)
+    if (clean === null) continue
+    if (seen.has(clean.id)) continue
+    seen.add(clean.id)
+    list.push(clean)
   }
   return list
 }

@@ -349,6 +349,20 @@ test('模板：顺序按提交的数组原样保存，拖动排序靠的就是�
   assert.deepEqual((await call(routes, 'GET', TEMPLATES)).body.value.templates.map((item) => item.id), ['c', 'a', 'b'])
 })
 
+test('模板：重复 id 只留最靠前的一条，双机合并冲突后不会长出两条', async (t) => {
+  const { file } = await freshStore(t)
+  const routes = fakeCtx({ session: fakeSession([]) })
+  await writeFile(file, JSON.stringify([
+    { id: 'a', title: '本机改的 A', hint: '', body: 'a' },
+    { id: 'b', title: 'B', hint: '', body: 'b' },
+    { id: 'a', title: '另一台机器改的 A', hint: '', body: 'a2' },
+  ]), 'utf8')
+  const got = (await call(routes, 'GET', TEMPLATES)).body.value
+  assert.equal(got.source, 'file')
+  assert.deepEqual(got.templates.map((item) => item.id), ['a', 'b'])
+  assert.equal(got.templates[0].title, '本机改的 A')
+})
+
 test('模板：删光后写空数组，起步模板不会长回来', async (t) => {
   const { file } = await freshStore(t)
   const routes = fakeCtx({ session: fakeSession([]) })
