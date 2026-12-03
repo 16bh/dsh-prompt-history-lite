@@ -39,6 +39,15 @@ The panel follows the host theme, light or dark:
 
 ![Template panel in dark mode](assets/templates-dark.png)
 
+### 4. select text in the conversation, insert it without copying
+
+Select any settled message text in the conversation and the host's selection surface appears above the composer with two buttons:
+
+- **Insert** writes the selection into the composer at the caret as plain, editable text — no clipboard involved, one undo step.
+- **Quote** inserts it as a quote chip that becomes a Markdown blockquote when sent.
+
+The host owns the selection rules, placement, and dismissal (outside click, `Escape`, new selection); the plugin only decides to show the surface and what the buttons do. Only text that the host already treats as selectable participates — displayed user messages and settled assistant text; tool output, streamed text and injected context do not.
+
 ### Settings
 
 Settings → **Prompt history lite** has two switches, both on by default: prompt enhancement and prompt templates. `↑` recall has no switch; it is the reason the plugin exists.
@@ -125,6 +134,15 @@ MIT. The idea for the plugin comes from [dsh-prompt-history](https://github.com/
 面板跟随宿主深浅色主题：
 
 ![深色主题下的模板面板](assets/templates-dark.png)
+
+### 四、选中会话里的文字，不用复制直接进输入框
+
+在会话里选中一段已经落定的文字，输入框上方的选区浮层会出现两个按钮：
+
+- **插入**：把选中的文字按光标位置写进输入框，是可编辑的纯文本、可撤销，不经过系统剪贴板。
+- **引用**：以引用块的形式放进输入框，发送时是 Markdown 引用。
+
+选区判定、浮层定位和关闭（外部点击、`Escape`、重新选择）都由宿主负责，插件只决定显不显示浮层、按钮做什么。只有宿主本来就认定为可选的文字参与：已展示的用户消息、已完成的 assistant 文本；工具输出、流式文本和注入上下文不参与。
 
 ### 设置
 
