@@ -5,7 +5,8 @@
  *   1. 空输入时按 ↑ 召回上一条发送过的消息（宿主现算，本页首次按 ↑ 时拉一次，浏览结束失效）
  *   2. 输入框动作行的 ✨：调宿主用当前会话模型把草稿改写得更短更准，
  *      流式写进原文/改写对比面板，由用户点「应用」才进草稿
- *   3. 输入框动作行的 📋：常用提示词面板，点一行按光标位置写进草稿，模板可增删改（localStorage）
+ *   3. 输入框动作行的 📋：常用提示词面板，点一行按光标位置写进草稿，模板可增删改
+ *      （存在宿主 ~/.dsh/prompt-history-lite/templates.json，agent 也能读写）
  *
  * 性能约束（上游 dsh-prompt-history 卡顿的根因就是这些常驻监听）：
  *   - 只有 1 个 document keydown 监听，随组件卸载移除
@@ -22,6 +23,7 @@ window.__ModuleLoader__.load({
     const HISTORY_ENDPOINT = 'prompt-history-lite/api/history'
     const ENHANCE_ENDPOINT = 'prompt-history-lite/api/enhance'
     const ENHANCE_STREAM_ENDPOINT = 'prompt-history-lite/api/enhance/stream'
+    const TEMPLATES_ENDPOINT = 'prompt-history-lite/api/templates'
     const PREFS_KEY = 'dsh-prompt-history-lite.prefs'
     const STYLE_ID = 'dsh-prompt-history-lite-style'
     const MAX_DRAFT_CHARS = 12000
@@ -88,7 +90,7 @@ window.__ModuleLoader__.load({
     }
 
     /* ---------------------------------------------------------------- */
-    /*  模板库：localStorage 持久化，首次用五条起步模板                    */
+    /*  模板库：宿主文件是唯一数据源，localStorage 只在老宿主上兜底        */
     /* ---------------------------------------------------------------- */
 
     const BUILTIN_TEMPLATES = [
@@ -160,31 +162,42 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // 宿主 ~/.dsh/prompt-history-lite/templates.json 是唯一数据源：
+    // 面板每次打开现拉，写走整表 PUT，agent 的 prompt_templates 工具读写同一份。
     let templatesCache = null
+    let templatesMode = null
+    let templatesLoad = null
 
-    // 从没写过 → 用起步模板；写过就是用户自己的，删光了也不回填
-    function readTemplates() {
-      if (templatesCache !== null) return templatesCache
+    function builtinTemplates() {
+      return BUILTIN_TEMPLATES.map(function (item) {
+        return { id: item.id, title: item.title, hint: item.hint, body: item.body }
+      })
+    }
+
+    // 老版本把模板存在这个 key 里；读到数组说明还有东西没迁走
+    function readLegacyTemplates() {
       let stored = null
       try {
         stored = JSON.parse(window.localStorage.getItem(TEMPLATES_KEY) || 'null')
       } catch (error) {
         stored = null
       }
-      if (Array.isArray(stored)) {
-        // 存储被外部写脏（扩展、控制台、旧版本）时别把几万条全渲染出来
-        templatesCache = stored.slice(0, MAX_TEMPLATES).map(cleanTemplate).filter(function (item) {
-          return item !== null
-        })
-      } else {
-        templatesCache = BUILTIN_TEMPLATES.map(function (item) {
-          return { id: item.id, title: item.title, hint: item.hint, body: item.body }
-        })
-      }
-      return templatesCache
+      if (!Array.isArray(stored)) return null
+      // 存储被外部写脏（扩展、控制台、旧版本）时别把几万条全渲染出来
+      return stored.slice(0, MAX_TEMPLATES).map(cleanTemplate).filter(function (item) {
+        return item !== null
+      })
     }
 
-    function writeTemplates(next) {
+    function dropLegacyTemplates() {
+      try {
+        window.localStorage.removeItem(TEMPLATES_KEY)
+      } catch (error) {
+        /* 删不掉不影响：内容已经和宿主一致 */
+      }
+    }
+
+    function writeLocalTemplates(next) {
       const capped = next.length > MAX_TEMPLATES ? next.slice(0, MAX_TEMPLATES) : next
       templatesCache = capped
       try {
@@ -192,36 +205,160 @@ window.__ModuleLoader__.load({
       } catch (error) {
         /* 隐私模式写不进去就只在本次会话生效 */
       }
+      return capped
     }
 
-    function saveTemplate(raw) {
+    // 宿主没有这个路由（老版本）时返回 null，其余错误按异常抛出
+    async function fetchTemplates() {
+      const response = await fetch(endpoint(TEMPLATES_ENDPOINT), { headers: { accept: 'application/json' } })
+      if (response.status === 404) return null
+      const payload = await response.json().catch(function () {
+        return null
+      })
+      if (response.ok !== true || payload === null || payload.ok !== true) {
+        throw new Error(failureText(payload, response))
+      }
+      const value = payload.value
+      const list = value === null || value === undefined ? undefined : value.templates
+      return {
+        templates: Array.isArray(list) ? list.map(cleanTemplate).filter(function (item) {
+          return item !== null
+        }) : [],
+        source: value !== null && value !== undefined && value.source === 'file' ? 'file' : 'default',
+      }
+    }
+
+    async function putTemplates(next) {
+      const response = await fetch(endpoint(TEMPLATES_ENDPOINT), {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ templates: next }),
+      })
+      const payload = await response.json().catch(function () {
+        return null
+      })
+      if (response.ok !== true || payload === null || payload.ok !== true) {
+        throw new Error(failureText(payload, response))
+      }
+      // 以宿主规整后的结果为准（去重、截断、字段清洗都可能在那边发生）
+      const stored = payload.value
+      const list = stored === null || stored === undefined ? undefined : stored.templates
+      if (!Array.isArray(list)) return next
+      return list.map(cleanTemplate).filter(function (item) {
+        return item !== null
+      })
+    }
+
+    function mergeById(base, preferred) {
+      const map = new Map()
+      base.forEach(function (item) {
+        map.set(item.id, item)
+      })
+      preferred.forEach(function (item) {
+        map.set(item.id, item)
+      })
+      return Array.from(map.values())
+    }
+
+    /**
+     * 一次性迁移：把老的 localStorage 模板搬到宿主，搬成功才删本地 key。
+     * 宿主还没写过文件（source='default'）就以本地为准，空列表也写进去，
+     * 免得删光的起步模板又长回来；宿主已经有文件（另一端口先迁过）就按 id 合并，
+     * 本地版本优先。
+     */
+    async function migrateLegacy(remote) {
+      const legacy = readLegacyTemplates()
+      if (legacy === null) return remote.templates
+      const merged = remote.source === 'default' ? legacy : mergeById(remote.templates, legacy)
+      let stored
+      try {
+        stored = await putTemplates(merged)
+      } catch (error) {
+        // 没搬成功就留着本地那份，下次打开再试
+        return remote.templates
+      }
+      dropLegacyTemplates()
+      return stored
+    }
+
+    // 首次加载：先问宿主，宿主不可用才退回本地存储
+    function ensureTemplates() {
+      if (templatesCache !== null) return Promise.resolve(templatesCache)
+      if (templatesLoad !== null) return templatesLoad
+      templatesLoad = (async function () {
+        let remote = null
+        try {
+          remote = await fetchTemplates()
+        } catch (error) {
+          remote = null
+        }
+        if (remote === null) {
+          const legacy = readLegacyTemplates()
+          templatesMode = 'local'
+          return writeLocalTemplates(legacy === null ? builtinTemplates() : legacy)
+        }
+        try {
+          templatesCache = await migrateLegacy(remote)
+        } catch (error) {
+          templatesCache = remote.templates
+        }
+        templatesMode = 'host'
+        return templatesCache
+      })()
+      templatesLoad.then(function () {
+        templatesLoad = null
+      }, function () {
+        templatesLoad = null
+      })
+      return templatesLoad
+    }
+
+    // 面板打开时重拉一次：agent 用 prompt_templates 改完，这里马上能看到
+    async function refreshTemplates() {
+      if (templatesMode !== 'host') return templatesCache
+      try {
+        const remote = await fetchTemplates()
+        if (remote !== null) templatesCache = remote.templates
+      } catch (error) {
+        /* 拉不到就先用缓存 */
+      }
+      return templatesCache
+    }
+
+    async function persistTemplates(next) {
+      if (templatesMode === 'local') return writeLocalTemplates(next)
+      templatesCache = await putTemplates(next)
+      return templatesCache
+    }
+
+    async function saveTemplate(raw) {
       const item = cleanTemplate(raw)
       if (item === null) return null
-      const list = readTemplates().slice()
+      const list = (await ensureTemplates()).slice()
       const at = list.findIndex(function (one) {
         return one.id === item.id
       })
       if (at === -1) list.push(item)
       else list[at] = item
-      writeTemplates(list)
+      await persistTemplates(list)
       return item
     }
 
-    function removeTemplate(id) {
-      const list = readTemplates()
+    async function removeTemplate(id) {
+      const list = (await ensureTemplates()).slice()
       const at = list.findIndex(function (one) {
         return one.id === id
       })
       if (at === -1) return null
-      writeTemplates(list.slice(0, at).concat(list.slice(at + 1)))
+      await persistTemplates(list.slice(0, at).concat(list.slice(at + 1)))
       return { item: list[at], index: at }
     }
 
-    function restoreTemplate(item, index) {
-      const list = readTemplates().slice()
+    async function restoreTemplate(item, index) {
+      const list = (await ensureTemplates()).slice()
       const at = Math.max(0, Math.min(index, list.length))
       list.splice(at, 0, item)
-      writeTemplates(list)
+      await persistTemplates(list)
     }
 
     /* ---------------------------------------------------------------- */
@@ -838,7 +975,25 @@ window.__ModuleLoader__.load({
           addButton.style.display = ''
           body.textContent = ''
 
-          const list = readTemplates()
+          if (templatesCache === null) {
+            const loading = document.createElement('div')
+            loading.className = 'dsh-phl-empty'
+            loading.textContent = '正在读取模板…'
+            body.appendChild(loading)
+            ensureTemplates().then(function () {
+              if (formOpen === false && panel.isConnected === true) renderList()
+            }).catch(function (error) {
+              if (formOpen === true || panel.isConnected === false) return
+              body.textContent = ''
+              const failed = document.createElement('div')
+              failed.className = 'dsh-phl-empty'
+              failed.textContent = '读取模板失败：' + messageOf(error)
+              body.appendChild(failed)
+            })
+            return
+          }
+
+          const list = templatesCache
           if (list.length === 0) {
             const empty = document.createElement('div')
             empty.className = 'dsh-phl-empty'
@@ -935,7 +1090,7 @@ window.__ModuleLoader__.load({
           form.appendChild(foot)
           body.appendChild(form)
 
-          function commit() {
+          async function commit() {
             const title = titleInput.value.trim()
             const text = bodyInput.value
             if (title === '') {
@@ -946,16 +1101,22 @@ window.__ModuleLoader__.load({
               toast('模板正文不能为空')
               return
             }
-            if (!editing && readTemplates().length >= MAX_TEMPLATES) {
+            if (!editing && templatesCache !== null && templatesCache.length >= MAX_TEMPLATES) {
               toast('最多存 ' + MAX_TEMPLATES + ' 条模板，先删几条再添')
               return
             }
-            const saved = saveTemplate({
-              id: editing ? item.id : templateId(),
-              title: title,
-              hint: hintInput.value.trim(),
-              body: text,
-            })
+            let saved = null
+            try {
+              saved = await saveTemplate({
+                id: editing ? item.id : templateId(),
+                title: title,
+                hint: hintInput.value.trim(),
+                body: text,
+              })
+            } catch (error) {
+              toast('没能保存模板：' + messageOf(error))
+              return
+            }
             if (saved === null) {
               toast('没能保存模板')
               return
@@ -976,22 +1137,33 @@ window.__ModuleLoader__.load({
         }
 
         function drop(item) {
-          const removed = removeTemplate(item.id)
-          if (removed === null) return
-          renderList()
-          toast('已删除模板「' + item.title + '」', {
-            label: '撤销',
-            run: function () {
-              restoreTemplate(removed.item, removed.index)
-              renderList()
-            },
+          removeTemplate(item.id).then(function (removed) {
+            if (removed === null) return
+            renderList()
+            toast('已删除模板「' + item.title + '」', {
+              label: '撤销',
+              run: function () {
+                restoreTemplate(removed.item, removed.index).then(function () {
+                  renderList()
+                }).catch(function (error) {
+                  toast('撤销失败：' + messageOf(error))
+                })
+              },
+            })
+          }).catch(function (error) {
+            toast('没能删除模板：' + messageOf(error))
           })
         }
 
-        renderList()
-
         document.body.appendChild(panel)
         place()
+        renderList()
+        if (templatesCache !== null) {
+          // agent 用 prompt_templates 改过模板的话，打开面板就能看到
+          refreshTemplates().then(function () {
+            if (formOpen === false && panel.isConnected === true) renderList()
+          })
+        }
 
         function place() {
           const anchor = anchorRef.current
@@ -1268,7 +1440,7 @@ window.__ModuleLoader__.load({
         option('enhance', '✨ 提示词增强',
           '用当前会话的模型把草稿改写成更短更准的提示词，流式写进原文/改写对比面板，点「应用」才进草稿。', prefs),
         option('templates', '📋 提示词模板',
-          '在输入框动作行打开常用提示词面板。内置 5 条起步模板（代码审查 / 解释代码 / 写测试 / 找边界情况 / 重构建议），可以自己增删改。', prefs))
+          '在输入框动作行打开常用提示词面板。内置 5 条起步模板（代码审查 / 解释代码 / 写测试 / 找边界情况 / 重构建议），可以自己增删改。模板存在 ~/.dsh/prompt-history-lite/templates.json，agent 也能通过 prompt_templates 工具读写。', prefs))
     }
 
     function option(key, title, desc, prefs) {

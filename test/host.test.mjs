@@ -1,15 +1,20 @@
 /**
- * 宿主半区的离线自测：不启动 DSH，用假的 ctx / req / res 直接打两个端点。
+ * 宿主半区的离线自测：不启动 DSH，用假的 ctx / req / res 直接打端点。
+ * 模板库用 DSH_PROMPT_HISTORY_LITE_DIR 指到临时目录，不碰真的 ~/.dsh。
  * 跑法：node --test test/host.test.mjs
  */
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { apply } from '../index.js'
 
 const HISTORY = '/prompt-history-lite/api/history'
 const ENHANCE = '/prompt-history-lite/api/enhance'
 const ENHANCE_STREAM = '/prompt-history-lite/api/enhance/stream'
+const TEMPLATES = '/prompt-history-lite/api/templates'
 
 function userMessage(text, kind = 'user') {
   return {
@@ -40,6 +45,7 @@ function fakeSession(events, header) {
 
 function fakeCtx(options = {}) {
   const routes = new Map()
+  const tools = new Map()
   const ctx = {
     effect(fn) {
       return fn()
@@ -61,10 +67,19 @@ function fakeCtx(options = {}) {
     get(name) {
       if (name === 'sessionController') return options.sessionController
       if (name === 'llm') return options.llm
+      if (name === 'tools') {
+        return {
+          register(entry) {
+            tools.set(entry.name, entry)
+            return () => tools.delete(entry.name)
+          },
+        }
+      }
       return undefined
     },
   }
   apply(ctx)
+  routes.tools = tools
   return routes
 }
 
@@ -285,3 +300,105 @@ test('流式：模型报错时用 error 帧收尾', async () => {
   assert.match(frames.at(-1).message, /401/)
 })
 
+
+/* ------------------------------------------------------------------ */
+/* 模板库                                                             */
+/* ------------------------------------------------------------------ */
+
+async function freshStore(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'phl-templates-'))
+  process.env.DSH_PROMPT_HISTORY_LITE_DIR = dir
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  return { file: join(dir, 'templates.json') }
+}
+
+test('模板：文件还不存在时返回 5 条起步模板，且不落盘', async (t) => {
+  const { file } = await freshStore(t)
+  const routes = fakeCtx({ session: fakeSession([]) })
+  const result = await call(routes, 'GET', TEMPLATES)
+  assert.equal(result.status, 200)
+  assert.equal(result.body.value.source, 'default')
+  assert.deepEqual(result.body.value.templates.map((one) => one.id), ['review', 'explain', 'test', 'edge', 'refactor'])
+  await assert.rejects(readFile(file, 'utf8'))
+})
+
+test('模板：PUT 整表替换后落盘，再读回来是 file', async (t) => {
+  const { file } = await freshStore(t)
+  const routes = fakeCtx({ session: fakeSession([]) })
+  const put = await call(routes, 'PUT', TEMPLATES, '', JSON.stringify({
+    templates: [{ id: 'a', title: ' A ', hint: 'h', body: '正文' }, { title: '', body: '没有标题，丢掉' }],
+  }))
+  assert.equal(put.status, 200)
+  assert.equal(put.body.value.source, 'file')
+  assert.deepEqual(put.body.value.templates, [{ id: 'a', title: 'A', hint: 'h', body: '正文' }])
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), [{ id: 'a', title: 'A', hint: 'h', body: '正文' }])
+  assert.deepEqual((await call(routes, 'GET', TEMPLATES)).body.value.source, 'file')
+})
+
+test('模板：删光后写空数组，起步模板不会长回来', async (t) => {
+  const { file } = await freshStore(t)
+  const routes = fakeCtx({ session: fakeSession([]) })
+  assert.equal((await call(routes, 'PUT', TEMPLATES, '', JSON.stringify({ templates: [] }))).status, 200)
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), [])
+  assert.deepEqual((await call(routes, 'GET', TEMPLATES)).body.value, { templates: [], source: 'file' })
+})
+
+test('模板：坏请求 400、坏文件按空库读、非 GET/PUT 405', async (t) => {
+  const { file } = await freshStore(t)
+  const routes = fakeCtx({ session: fakeSession([]) })
+  assert.equal((await call(routes, 'PUT', TEMPLATES, '', JSON.stringify({ templates: [{ title: '', body: 'x' }] }))).status, 400)
+  assert.equal((await call(routes, 'PUT', TEMPLATES, '', JSON.stringify({ templates: 'nope' }))).status, 400)
+  assert.equal((await call(routes, 'PUT', TEMPLATES, '', '{')).status, 400)
+  assert.equal((await call(routes, 'POST', TEMPLATES, '', '{}')).status, 405)
+  // 写坏的库不能让面板整个打不开
+  await writeFile(file, '{oops', 'utf8')
+  assert.deepEqual((await call(routes, 'GET', TEMPLATES)).body.value, { templates: [], source: 'file' })
+})
+
+test('模板：准入失败返回 403', async (t) => {
+  await freshStore(t)
+  const routes = fakeCtx({ session: fakeSession([]), rejected: true })
+  assert.equal((await call(routes, 'GET', TEMPLATES)).status, 403)
+})
+
+test('模板工具：list/add/update/remove 和面板共用同一个文件', async (t) => {
+  const { file } = await freshStore(t)
+  const routes = fakeCtx({ session: fakeSession([]) })
+  const tool = routes.tools.get('prompt_templates')
+  assert.ok(tool !== undefined, 'prompt_templates 未注册')
+
+  const listed = await tool.execute({ action: 'list' })
+  assert.equal(listed.total, 5)
+  assert.equal(listed.source, 'default')
+
+  const added = await tool.execute({ action: 'add', title: '发布说明', hint: '按版本生成', body: '写发布说明' })
+  assert.equal(added.action, 'add')
+  assert.equal(added.total, 6)
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).length, 6)
+
+  const updated = await tool.execute({ action: 'update', id: added.template.id, hint: '改过的说明' })
+  assert.equal(updated.template.title, '发布说明')
+  assert.equal(updated.template.body, '写发布说明')
+  assert.equal(updated.template.hint, '改过的说明')
+
+  const removed = await tool.execute({ action: 'remove', id: added.template.id })
+  assert.equal(removed.total, 5)
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).length, 5)
+
+  await assert.rejects(tool.execute({ action: 'update', id: 'nope', title: 'x' }), /no template/)
+  await assert.rejects(tool.execute({ action: 'add', title: '只有标题' }), /non-empty body/)
+  await assert.rejects(tool.execute({ action: 'bogus' }), /unknown action/)
+})
+
+test('模板工具：并发写串行化，不会互相覆盖', async (t) => {
+  const { file } = await freshStore(t)
+  const routes = fakeCtx({ session: fakeSession([]) })
+  const tool = routes.tools.get('prompt_templates')
+  await Promise.all([
+    tool.execute({ action: 'add', title: 'A', body: 'a' }),
+    tool.execute({ action: 'add', title: 'B', body: 'b' }),
+    tool.execute({ action: 'add', title: 'C', body: 'c' }),
+  ])
+  const stored = JSON.parse(await readFile(file, 'utf8'))
+  assert.deepEqual(stored.slice(5).map((one) => one.title), ['A', 'B', 'C'])
+})

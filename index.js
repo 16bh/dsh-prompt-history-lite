@@ -1,14 +1,23 @@
 /**
  * dsh-prompt-history-lite — 宿主侧。
  *
- * 只提供三个只读端点，全部计算都在本机 web 服务里完成，客户端按需调用：
+ * 端点，计算全部在本机 web 服务里完成，客户端按需调用：
  *   GET  /prompt-history-lite/api/history?sessionId=…  该会话里真人发送过的提示词，新→旧
  *   POST /prompt-history-lite/api/enhance              一次性返回改写结果
  *   POST /prompt-history-lite/api/enhance/stream       流式返回改写结果（NDJSON，一行一帧）
+ *   GET  /prompt-history-lite/api/templates            模板库（文件不存在时返回起步模板）
+ *   PUT  /prompt-history-lite/api/templates            整表替换模板库
+ *
+ * 模板库落在 ~/.dsh/prompt-history-lite/templates.json，是唯一数据源：面板和
+ * prompt_templates 工具读写同一份文件，所以 agent 也能读改模板。
  *
  * 设计约束（与上游 dsh-prompt-history 的区别）：不缓存快照、不订阅会话事件、
  * 不起定时器；每次请求现算，会话日志本身就是唯一数据源。
  */
+
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
 
 export const name = 'dsh-prompt-history-lite'
 export const inject = ['webServer', 'sessions', 'connection']
@@ -16,6 +25,7 @@ export const inject = ['webServer', 'sessions', 'connection']
 const HISTORY_PATH = '/prompt-history-lite/api/history'
 const ENHANCE_PATH = '/prompt-history-lite/api/enhance'
 const ENHANCE_STREAM_PATH = '/prompt-history-lite/api/enhance/stream'
+const TEMPLATES_PATH = '/prompt-history-lite/api/templates'
 
 /** 单次最多返回多少条历史，防止超长会话把响应撑大。 */
 const MAX_PROMPTS = 100
@@ -77,6 +87,12 @@ export function apply(ctx) {
     path: ENHANCE_STREAM_PATH,
     handler: (req, res) => void handleEnhanceStream(ctx, req, res),
   }))
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: TEMPLATES_PATH,
+    handler: (req, res) => void handleTemplates(ctx, req, res),
+  }))
+  registerTemplatesTool(ctx)
 }
 
 /* ------------------------------------------------------------------ */
@@ -225,6 +241,307 @@ async function handleEnhanceStream(ctx, req, res) {
       /* 连接已断 */
     }
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* 模板库                                                             */
+/* ------------------------------------------------------------------ */
+
+/** 模板库落盘位置。DSH_PROMPT_HISTORY_LITE_DIR 只给离线自测用。 */
+function templatesFile() {
+  const dir = process.env.DSH_PROMPT_HISTORY_LITE_DIR || join(homedir(), '.dsh', 'prompt-history-lite')
+  return join(dir, 'templates.json')
+}
+
+/**
+ * 起步模板：文件还不存在时返回这一组。改了这里要同步改 client.js 的
+ * BUILTIN_TEMPLATES（客户端只在老宿主回落 localStorage 时还留着那份副本）。
+ */
+const BUILTIN_TEMPLATES = [
+  {
+    id: 'review',
+    title: '代码审查',
+    hint: '按严重程度列出问题与改法',
+    body: '请审查下面的代码，按严重程度从高到低列出问题。每条包含：位置、问题、为什么是问题、可以直接落地的改法。\n'
+      + '重点关注正确性、边界条件、错误处理、并发与资源释放、性能、可读性。不要停在结论上。\n\n'
+      + '代码：\n',
+  },
+  {
+    id: 'explain',
+    title: '解释代码',
+    hint: '一句话说清作用再讲关键步骤',
+    body: '解释这段代码做了什么。先一句话说清整体作用，再按执行顺序说明关键步骤，最后指出隐含前提和可能的坑。\n'
+      + '读者是有经验的工程师，不要逐行复述语法。\n\n'
+      + '代码：\n',
+  },
+  {
+    id: 'test',
+    title: '写测试',
+    hint: '覆盖正常、边界、异常路径',
+    body: '为下面的代码写单元测试，覆盖：正常路径、边界值、异常路径、并发或重复调用。\n'
+      + '用项目已有的测试框架与命名风格，只写能跑起来的测试，不要写伪代码或 TODO。\n\n'
+      + '代码：\n',
+  },
+  {
+    id: 'edge',
+    title: '找边界情况',
+    hint: '列出所有可能出错的输入与状态',
+    body: '列出这段逻辑里所有可能出错的边界情况：空值、极值、超长输入、编码与时区、并发、幂等与重试、上游超时、部分失败。\n'
+      + '每条给出触发条件和预期后果，并标注哪些是真问题、哪些可以忽略。\n\n'
+      + '代码：\n',
+  },
+  {
+    id: 'refactor',
+    title: '重构建议',
+    hint: '按收益排序，带改后片段',
+    body: '给出这段代码的重构方案，按收益从高到低排序。每条说明改什么、为什么改、风险在哪里，并给出改后的关键代码片段。\n'
+      + '优先消除重复和隐式状态，不动无关代码，不引入新依赖。\n\n'
+      + '代码：\n',
+  },
+]
+
+const MAX_TEMPLATES = 200
+const MAX_TEMPLATE_TITLE = 60
+const MAX_TEMPLATE_HINT = 80
+const MAX_TEMPLATE_BODY = 8000
+
+function newTemplateId() {
+  return 'tpl-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7)
+}
+
+function cleanTemplate(raw) {
+  if (raw === null || typeof raw !== 'object') return null
+  const title = typeof raw.title === 'string' ? raw.title.trim() : ''
+  const body = typeof raw.body === 'string' ? raw.body : ''
+  if (title === '' || body.trim() === '') return null
+  const hint = typeof raw.hint === 'string' ? raw.hint.trim() : ''
+  const id = typeof raw.id === 'string' && raw.id !== '' ? raw.id : newTemplateId()
+  return {
+    id: id,
+    title: title.slice(0, MAX_TEMPLATE_TITLE),
+    hint: hint.slice(0, MAX_TEMPLATE_HINT),
+    body: body.slice(0, MAX_TEMPLATE_BODY),
+  }
+}
+
+function cleanTemplates(raw) {
+  if (!Array.isArray(raw)) return []
+  const list = []
+  for (const item of raw.slice(0, MAX_TEMPLATES)) {
+    const clean = cleanTemplate(item)
+    if (clean !== null) list.push(clean)
+  }
+  return list
+}
+
+function builtinTemplates() {
+  return BUILTIN_TEMPLATES.map((one) => ({ ...one }))
+}
+
+/** 读库：文件不存在返回 undefined（尚未初始化），内容坏掉按空库处理。 */
+async function readStoredTemplates() {
+  let text
+  try {
+    text = await readFile(templatesFile(), 'utf8')
+  } catch (error) {
+    if (error !== null && typeof error === 'object' && error.code === 'ENOENT') return undefined
+    throw error
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return []
+  }
+  return cleanTemplates(parsed)
+}
+
+/** 先写临时文件再 rename，避免写一半留下半个 JSON。 */
+async function writeStoredTemplates(list) {
+  const file = templatesFile()
+  await mkdir(dirname(file), { recursive: true })
+  const temp = file + '.' + process.pid + '.tmp'
+  await writeFile(temp, JSON.stringify(list, null, 2) + '\n', 'utf8')
+  try {
+    await rename(temp, file)
+  } catch (error) {
+    await unlink(temp).catch(() => {})
+    throw error
+  }
+}
+
+async function loadTemplates() {
+  const stored = await readStoredTemplates()
+  if (stored === undefined) return { templates: builtinTemplates(), source: 'default' }
+  return { templates: stored, source: 'file' }
+}
+
+/**
+ * 面板（HTTP）和 agent 工具可能同时改库：把读改写串起来，
+ * 避免各自读到旧列表再互相覆盖。
+ */
+let mutationChain = Promise.resolve()
+
+function mutateTemplates(step) {
+  const run = mutationChain.then(step, step)
+  mutationChain = run.then(() => {}, () => {})
+  return run
+}
+
+async function handleTemplates(ctx, req, res) {
+  let admitted
+  try {
+    admitted = isAdmitted(ctx, req)
+  } catch (error) {
+    return sendJson(res, 500, failure('internal', describe(error)))
+  }
+  if (!admitted) return sendJson(res, 403, failure('forbidden', '当前请求未被本机连接放行'))
+
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    try {
+      return sendJson(res, 200, { ok: true, value: await loadTemplates() })
+    } catch (error) {
+      return sendJson(res, 500, failure('internal', describe(error)))
+    }
+  }
+  if (req.method !== 'PUT') return sendJson(res, 405, failure('method', '只支持 GET / PUT'))
+
+  let body
+  try {
+    body = JSON.parse(await readBody(req))
+  } catch (error) {
+    return sendJson(res, 400, failure('bad-request', describe(error)))
+  }
+  const incoming = body === null || typeof body !== 'object' ? undefined : body.templates
+  if (!Array.isArray(incoming)) return sendJson(res, 400, failure('bad-request', 'templates 必须是数组'))
+  const cleaned = cleanTemplates(incoming)
+  if (incoming.length > 0 && cleaned.length === 0) {
+    return sendJson(res, 400, failure('invalid', '没有一条模板有效：标题和正文都不能为空'))
+  }
+
+  try {
+    await mutateTemplates(() => writeStoredTemplates(cleaned))
+    return sendJson(res, 200, { ok: true, value: { templates: cleaned, source: 'file' } })
+  } catch (error) {
+    return sendJson(res, 500, failure('write-failed', '模板写不进磁盘：' + describe(error)))
+  }
+}
+
+/**
+ * 给 agent 的模板读写入口。和面板共用同一个文件，所以两边改的都立刻互相可见；
+ * 写操作走同一把串行锁，不会把对方刚写的列表覆盖掉。
+ */
+function registerTemplatesTool(ctx) {
+  const tools = typeof ctx.get === 'function' ? ctx.get('tools', false) : undefined
+  if (tools === undefined || tools === null || typeof tools.register !== 'function') return
+  const itemSchema = {
+    type: 'object',
+    properties: {
+      id: { type: 'string' },
+      title: { type: 'string' },
+      hint: { type: 'string' },
+      body: { type: 'string' },
+    },
+    required: ['id', 'title', 'body'],
+  }
+  ctx.effect(() => tools.register({
+    name: 'prompt_templates',
+    description: 'List, add, update or remove the reusable composer prompt templates of dsh-prompt-history-lite. This is the same store the 📋 panel in the composer reads and writes (~/.dsh/prompt-history-lite/templates.json), so changes show up in the panel immediately.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'add', 'update', 'remove'] },
+        id: { type: 'string', description: 'Template id; required for update and remove.' },
+        title: { type: 'string', description: 'Title, at most 60 characters.' },
+        hint: { type: 'string', description: 'One-line hint shown under the title, at most 80 characters.' },
+        body: { type: 'string', description: 'Body inserted into the composer, at most 8000 characters.' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          action: { type: 'string' },
+          source: { type: 'string' },
+          total: { type: 'number' },
+          template: itemSchema,
+          templates: { type: 'array', items: itemSchema },
+        },
+        required: ['ok', 'action', 'total'],
+      },
+      render: (_args, value) => [{ type: 'text', text: renderTemplatesPage(value) }],
+    },
+    isConcurrencySafe: () => false,
+    execute: (args) => runTemplatesTool(args),
+  }), 'dsh-prompt-history-lite: templates tool')
+}
+
+function renderTemplatesPage(value) {
+  if (value.action === 'list') {
+    if (value.total === 0) return '(no templates)'
+    return value.templates.map((one) => '[' + one.id + '] ' + one.title
+      + (one.hint === '' ? '' : ' — ' + one.hint) + '\n' + one.body).join('\n\n')
+  }
+  const one = value.template
+  return value.action + ': [' + one.id + '] ' + one.title + ' (total ' + value.total + ')'
+}
+
+async function runTemplatesTool(args) {
+  const action = args !== null && typeof args === 'object' && typeof args.action === 'string' ? args.action : 'list'
+  const text = (value) => (typeof value === 'string' ? value : '')
+
+  if (action === 'list') {
+    const state = await loadTemplates()
+    return { ok: true, action: action, source: state.source, total: state.templates.length, templates: state.templates }
+  }
+
+  if (action === 'add') {
+    const item = cleanTemplate({ id: newTemplateId(), title: text(args.title), hint: text(args.hint), body: text(args.body) })
+    if (item === null) throw new Error('add needs a non-empty title and a non-empty body')
+    return mutateTemplates(async () => {
+      const state = await loadTemplates()
+      if (state.templates.length >= MAX_TEMPLATES) {
+        throw new Error('template store is full (' + MAX_TEMPLATES + '); remove one first')
+      }
+      const next = state.templates.concat(item)
+      await writeStoredTemplates(next)
+      return { ok: true, action: action, total: next.length, template: item }
+    })
+  }
+
+  if (action === 'update' || action === 'remove') {
+    const id = text(args.id)
+    if (id === '') throw new Error(action + ' needs an id')
+    return mutateTemplates(async () => {
+      const state = await loadTemplates()
+      const at = state.templates.findIndex((one) => one.id === id)
+      if (at === -1) throw new Error('no template with id ' + JSON.stringify(id))
+      const current = state.templates[at]
+      const next = state.templates.slice()
+
+      if (action === 'remove') {
+        next.splice(at, 1)
+        await writeStoredTemplates(next)
+        return { ok: true, action: action, total: next.length, template: current }
+      }
+
+      const updated = cleanTemplate({
+        id: current.id,
+        title: args.title === undefined ? current.title : text(args.title),
+        hint: args.hint === undefined ? current.hint : text(args.hint),
+        body: args.body === undefined ? current.body : text(args.body),
+      })
+      if (updated === null) throw new Error('updated template needs a non-empty title and a non-empty body')
+      next[at] = updated
+      await writeStoredTemplates(next)
+      return { ok: true, action: action, total: next.length, template: updated }
+    })
+  }
+
+  throw new Error('unknown action ' + JSON.stringify(action) + '; expected list, add, update or remove')
 }
 
 /* ------------------------------------------------------------------ */

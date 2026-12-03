@@ -31,7 +31,9 @@ The `📋` button opens a panel of templates. Clicking a row inserts its body at
 
 ![Template panel](assets/templates.png)
 
-Five starting templates ship built in — code review, explain code, write tests, find edge cases, refactor suggestions — and you can add, edit and delete your own. Deleting offers an undo. Everything is stored in `localStorage`; the starting templates come back only if the key is missing entirely, so an empty list stays empty.
+Five starting templates ship built in — code review, explain code, write tests, find edge cases, refactor suggestions — and you can add, edit and delete your own. Deleting offers an undo.
+
+The templates live in `~/.dsh/prompt-history-lite/templates.json`, a plain JSON array on the host, and that file is the only source of truth. The `prompt_templates` agent tool reads and writes the same file, so you can also ask the model to add, rewrite or prune templates for you, and the panel shows the change the next time you open it. The five starting templates are served only while the file does not exist; once anything has been saved — including an empty list — the file wins and deleted templates stay deleted. Templates from the old `localStorage` store are migrated into the file the first time the panel opens, and the old key is removed once the write succeeds.
 
 The panel follows the host theme, light or dark:
 
@@ -54,18 +56,18 @@ git clone https://github.com/16bh/dsh-prompt-history-lite.git
 dsh plugin --profile <your profile> add link:$PWD/dsh-prompt-history-lite
 ```
 
-The browser half is picked up on page reload; the host half registers its two routes at startup, so restart DSH once after installing.
+The browser half is picked up on page reload; the host half registers its four routes at startup, so restart DSH once after installing.
 
 ## Implementation notes
 
 - **No build step.** Plain ESM, no bundler, no dependencies. `index.js` is the host half, `client.js` the browser half, loaded through the host's module loader.
-- **Three routes, all under `/api/prompt-history-lite/`**: `history` (the session's sent messages), `enhance` (one-shot) and `enhance/stream` (NDJSON, one frame per line). Requests are admitted through the host connection service, the same check the host applies to its own API.
+- **Four routes, all under `/api/prompt-history-lite/`**: `history` (the session's sent messages), `enhance` (one-shot), `enhance/stream` (NDJSON, one frame per line) and `templates` (GET/PUT the template store as a whole). Requests are admitted through the host connection service, the same check the host applies to its own API.
 - **History is computed on demand.** The host folds the session's events into a list of sent message bodies when asked, instead of watching the DOM or subscribing to every event on the client.
 - **One resident listener.** A single captured `keydown` on `document`, removed on unmount, handles `↑`/`↓`/`Esc` and only while the composer is empty. No `MutationObserver`, no timers, no polling, no `selectionchange`/`scroll`/`resize` handlers.
 - **The model route follows the session.** The enhancement runs on whatever provider, model and reasoning effort the current session resolved to, at the lowest reasoning effort the model offers — rewriting is generation, not deliberation.
 - **Panels are plain DOM.** The client loader hands the plugin React, and React owns the two buttons in the action row; the panels and the toast are built with `document.createElement` and mounted next to `document.body`, which keeps them out of the composer's re-render path.
 - **Colours come from host theme tokens** (`--dsw-alias-*`), so light and dark mode both follow the host without a hard-coded palette.
-- **Templates have a single source of truth**: one `localStorage` key, at most 200 entries, 8000 characters per body.
+- **Templates have a single source of truth**: `~/.dsh/prompt-history-lite/templates.json`, at most 200 entries, 8000 characters per body. Writes go to a temp file and are renamed into place; the panel and the `prompt_templates` tool share one serialized read-modify-write chain, so they cannot overwrite each other. `localStorage` is only a fallback for hosts without the route, and the place the old templates are migrated from.
 
 ## Development
 
@@ -116,7 +118,9 @@ MIT. The idea for the plugin comes from [dsh-prompt-history](https://github.com/
 
 ![模板面板](assets/templates.png)
 
-装好就有 5 条起步模板（代码审查 / 解释代码 / 写测试 / 找边界情况 / 重构建议），可以自己新增、编辑、删除，删除有撤销。全部存在 `localStorage`；只有这个 key 完全不存在时才回填起步模板，你删光了它也不会自己长回来。
+装好就有 5 条起步模板（代码审查 / 解释代码 / 写测试 / 找边界情况 / 重构建议），可以自己新增、编辑、删除，删除有撤销。
+
+模板存在宿主上的 `~/.dsh/prompt-history-lite/templates.json`（一个纯 JSON 数组），这份文件是唯一数据源。agent 工具 `prompt_templates` 读写的是同一个文件，所以也可以直接让模型帮你加、改、删模板，下次打开面板就能看到。只有文件还不存在时才给 5 条起步模板；一旦保存过（哪怕保存的是空列表）就以文件为准，删掉的模板不会自己长回来。老版本存在 `localStorage` 里的模板会在第一次打开面板时自动迁移到文件里，写成功后再删掉旧 key。
 
 面板跟随宿主深浅色主题：
 
@@ -139,18 +143,18 @@ git clone https://github.com/16bh/dsh-prompt-history-lite.git
 dsh plugin --profile <你的 profile> add link:$PWD/dsh-prompt-history-lite
 ```
 
-前端半区刷新页面即生效；宿主半区在启动时注册两条路由，装完重启一次 DSH。
+前端半区刷新页面即生效；宿主半区在启动时注册四条路由，装完重启一次 DSH。
 
 ## 实现要点
 
 - **无构建**：纯 ESM，无打包器、无依赖。`index.js` 是宿主半区，`client.js` 是浏览器半区，走宿主的模块加载器。
-- **三条路由**，都在 `/api/prompt-history-lite/` 下：`history`（本会话发过的消息）、`enhance`（一次性）、`enhance/stream`（NDJSON，一行一帧）。请求走宿主连接服务的准入校验。
+- **四条路由**，都在 `/api/prompt-history-lite/` 下：`history`（本会话发过的消息）、`enhance`（一次性）、`enhance/stream`（NDJSON，一行一帧）、`templates`（GET/PUT 整表读写模板库）。请求走宿主连接服务的准入校验。
 - **历史按需计算**：宿主在你按 `↑` 时才折叠会话事件，客户端不监听 DOM、不订阅事件流。
 - **只有一个常驻监听**：`document` 捕获阶段的一个 `keydown`，卸载时移除，只在草稿为空时接管 `↑`/`↓`/`Esc`。没有 `MutationObserver`、没有定时器、没有轮询、没有 `selectionchange`/`scroll`/`resize`。
 - **模型跟随会话**：用当前会话解析到的 provider / model，并把推理强度降到该模型最省的一档——改写是生成，不是思考。
 - **面板用原生 DOM**：动作行的两个按钮是 React 组件，面板和 toast 用 `document.createElement` 挂到 `document.body` 旁边，不进入输入框的重渲染链路。
 - **配色全走宿主主题令牌**（`--dsw-alias-*`），深浅色都不写死颜色。
-- **模板只有一个数据源**：一个 `localStorage` key，最多 200 条，单条正文上限 8000 字。
+- **模板只有一个数据源**：`~/.dsh/prompt-history-lite/templates.json`，最多 200 条，单条正文上限 8000 字。写入先落临时文件再 rename；面板和 `prompt_templates` 工具共用同一条串行读改写链，不会互相覆盖。`localStorage` 只作为没有该路由的老宿主的兜底，以及老数据的迁移来源。
 
 ## 开发
 
