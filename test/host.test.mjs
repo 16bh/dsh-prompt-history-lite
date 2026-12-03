@@ -335,6 +335,20 @@ test('模板：PUT 整表替换后落盘，再读回来是 file', async (t) => {
   assert.deepEqual((await call(routes, 'GET', TEMPLATES)).body.value.source, 'file')
 })
 
+test('模板：顺序按提交的数组原样保存，拖动排序靠的就是这一点', async (t) => {
+  const { file } = await freshStore(t)
+  const routes = fakeCtx({ session: fakeSession([]) })
+  const one = { id: 'a', title: 'A', hint: '', body: 'a' }
+  const two = { id: 'b', title: 'B', hint: '', body: 'b' }
+  const three = { id: 'c', title: 'C', hint: '', body: 'c' }
+  assert.equal((await call(routes, 'PUT', TEMPLATES, '', JSON.stringify({ templates: [one, two, three] }))).status, 200)
+  const moved = await call(routes, 'PUT', TEMPLATES, '', JSON.stringify({ templates: [three, one, two] }))
+  assert.equal(moved.status, 200)
+  assert.deepEqual(moved.body.value.templates.map((item) => item.id), ['c', 'a', 'b'])
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).map((item) => item.id), ['c', 'a', 'b'])
+  assert.deepEqual((await call(routes, 'GET', TEMPLATES)).body.value.templates.map((item) => item.id), ['c', 'a', 'b'])
+})
+
 test('模板：删光后写空数组，起步模板不会长回来', async (t) => {
   const { file } = await freshStore(t)
   const routes = fakeCtx({ session: fakeSession([]) })

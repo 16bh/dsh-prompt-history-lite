@@ -31,7 +31,7 @@ The `📋` button opens a panel of templates. Clicking a row inserts its body at
 
 ![Template panel](assets/templates.png)
 
-Five starting templates ship built in — code review, explain code, write tests, find edge cases, refactor suggestions — and you can add, edit and delete your own. Deleting offers an undo.
+Five starting templates ship built in — code review, explain code, write tests, find edge cases, refactor suggestions — and you can add, edit and delete your own. Deleting offers an undo. Drag a row by the grip on its left to reorder the list; the order is saved to the file.
 
 The templates live in `~/.dsh/prompt-history-lite/templates.json`, a plain JSON array on the host, and that file is the only source of truth. The `prompt_templates` agent tool reads and writes the same file, so you can also ask the model to add, rewrite or prune templates for you, and the panel shows the change the next time you open it. The five starting templates are served only while the file does not exist; once anything has been saved — including an empty list — the file wins and deleted templates stay deleted. Templates from the old `localStorage` store are migrated into the file the first time the panel opens, and the old key is removed once the write succeeds.
 
@@ -118,7 +118,7 @@ MIT. The idea for the plugin comes from [dsh-prompt-history](https://github.com/
 
 ![模板面板](assets/templates.png)
 
-装好就有 5 条起步模板（代码审查 / 解释代码 / 写测试 / 找边界情况 / 重构建议），可以自己新增、编辑、删除，删除有撤销。
+装好就有 5 条起步模板（代码审查 / 解释代码 / 写测试 / 找边界情况 / 重构建议），可以自己新增、编辑、删除，删除有撤销。鼠标移到行上，左边会出现拖动把手，按住拖动即可调整顺序，顺序会写进文件。
 
 模板存在宿主上的 `~/.dsh/prompt-history-lite/templates.json`（一个纯 JSON 数组），这份文件是唯一数据源。agent 工具 `prompt_templates` 读写的是同一个文件，所以也可以直接让模型帮你加、改、删模板，下次打开面板就能看到。只有文件还不存在时才给 5 条起步模板；一旦保存过（哪怕保存的是空列表）就以文件为准，删掉的模板不会自己长回来。老版本存在 `localStorage` 里的模板会在第一次打开面板时自动迁移到文件里，写成功后再删掉旧 key。
 

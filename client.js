@@ -361,6 +361,23 @@ window.__ModuleLoader__.load({
       await persistTemplates(list)
     }
 
+    // 拖动排序：把 id 挪到 targetId 前/后。顺序就是文件里数组的顺序，所以整表写回去
+    async function moveTemplate(id, targetId, placeAfter) {
+      const list = (await ensureTemplates()).slice()
+      const from = list.findIndex(function (one) {
+        return one.id === id
+      })
+      if (from === -1 || id === targetId) return null
+      const moved = list.splice(from, 1)[0]
+      const at = list.findIndex(function (one) {
+        return one.id === targetId
+      })
+      if (at === -1) return null
+      list.splice(placeAfter === true ? at + 1 : at, 0, moved)
+      await persistTemplates(list)
+      return templatesCache
+    }
+
     /* ---------------------------------------------------------------- */
     /* 编辑器：rc.5 的 DOM 钩子与 InputActions                          */
     /* ---------------------------------------------------------------- */
@@ -969,8 +986,109 @@ window.__ModuleLoader__.load({
           return button
         }
 
+        // 拖动排序：状态整个面板一份，行只负责报事件
+        let dragId = null
+        let dropRow = null
+        let dropAfter = false
+        let dragY = 0
+        let dragTimer = null
+
+        function rows() {
+          return Array.prototype.slice.call(body.querySelectorAll('.dsh-phl-row'))
+        }
+
+        function clearDropMarks() {
+          rows().forEach(function (one) {
+            one.classList.remove('is-drop-before')
+            one.classList.remove('is-drop-after')
+          })
+          dropRow = null
+        }
+
+        function stopDrag() {
+          dragId = null
+          dropAfter = false
+          if (dragTimer !== null) {
+            window.clearTimeout(dragTimer)
+            dragTimer = null
+          }
+          clearDropMarks()
+          rows().forEach(function (one) {
+            one.classList.remove('is-dragging')
+            one.draggable = false
+          })
+        }
+
+        // 拖到列表上/下边缘时自动滚动，长列表也挪得到位
+        function tickDragScroll() {
+          dragTimer = null
+          if (dragId === null) return
+          const rect = body.getBoundingClientRect()
+          if (dragY < rect.top + 24 && body.scrollTop > 0) body.scrollTop -= 8
+          else if (dragY > rect.bottom - 24 && body.scrollTop + body.clientHeight < body.scrollHeight) body.scrollTop += 8
+          dragTimer = window.setTimeout(tickDragScroll, 32)
+        }
+
+        function wireDrag(row, grip, item) {
+          grip.addEventListener('mousedown', function () {
+            row.draggable = true
+          })
+          row.addEventListener('mouseup', function () {
+            if (dragId === null) row.draggable = false
+          })
+          row.addEventListener('dragstart', function (event) {
+            if (row.draggable !== true) {
+              event.preventDefault()
+              return
+            }
+            dragId = item.id
+            row.classList.add('is-dragging')
+            if (event.dataTransfer !== null && event.dataTransfer !== undefined) {
+              event.dataTransfer.effectAllowed = 'move'
+              event.dataTransfer.setData('text/plain', item.id)
+            }
+            dragY = event.clientY
+            if (dragTimer === null) dragTimer = window.setTimeout(tickDragScroll, 32)
+          })
+          row.addEventListener('dragover', function (event) {
+            if (dragId === null) return
+            event.preventDefault()
+            if (event.dataTransfer !== null && event.dataTransfer !== undefined) event.dataTransfer.dropEffect = 'move'
+            dragY = event.clientY
+            if (item.id === dragId) {
+              clearDropMarks()
+              return
+            }
+            const rect = row.getBoundingClientRect()
+            const after = event.clientY > rect.top + rect.height / 2
+            if (dropRow !== row || dropAfter !== after) {
+              clearDropMarks()
+              dropRow = row
+              dropAfter = after
+              row.classList.add(after ? 'is-drop-after' : 'is-drop-before')
+            }
+          })
+          row.addEventListener('drop', function (event) {
+            if (dragId === null) return
+            event.preventDefault()
+            const moving = dragId
+            const after = dropAfter
+            const anchor = item.id
+            stopDrag()
+            if (moving === anchor) return
+            moveTemplate(moving, anchor, after).then(function () {
+              if (panel.isConnected === true) renderList()
+            }).catch(function (error) {
+              if (panel.isConnected === true) renderList()
+              toast('没能保存顺序：' + messageOf(error))
+            })
+          })
+          row.addEventListener('dragend', stopDrag)
+        }
+
         function renderList() {
           formOpen = false
+          if (dragId !== null) stopDrag()
           headTitle.textContent = '常用提示词'
           addButton.style.display = ''
           body.textContent = ''
@@ -1006,6 +1124,12 @@ window.__ModuleLoader__.load({
             const row = document.createElement('div')
             row.className = 'dsh-phl-row'
 
+            const grip = document.createElement('span')
+            grip.className = 'dsh-phl-grip'
+            grip.title = '拖动调整顺序'
+            grip.textContent = '⠿'
+            row.appendChild(grip)
+
             const main = document.createElement('button')
             main.type = 'button'
             main.className = 'dsh-phl-row-main'
@@ -1034,6 +1158,7 @@ window.__ModuleLoader__.load({
               drop(item)
             }))
             row.appendChild(tools)
+            wireDrag(row, grip, item)
 
             body.appendChild(row)
           })
@@ -1440,7 +1565,7 @@ window.__ModuleLoader__.load({
         option('enhance', '✨ 提示词增强',
           '用当前会话的模型把草稿改写成更短更准的提示词，流式写进原文/改写对比面板，点「应用」才进草稿。', prefs),
         option('templates', '📋 提示词模板',
-          '在输入框动作行打开常用提示词面板。内置 5 条起步模板（代码审查 / 解释代码 / 写测试 / 找边界情况 / 重构建议），可以自己增删改。模板存在 ~/.dsh/prompt-history-lite/templates.json，agent 也能通过 prompt_templates 工具读写。', prefs))
+          '在输入框动作行打开常用提示词面板。内置 5 条起步模板（代码审查 / 解释代码 / 写测试 / 找边界情况 / 重构建议），可以自己增删改、拖动排序。模板存在 ~/.dsh/prompt-history-lite/templates.json，agent 也能通过 prompt_templates 工具读写。', prefs))
     }
 
     function option(key, title, desc, prefs) {
@@ -1477,6 +1602,12 @@ window.__ModuleLoader__.load({
       '.dsh-phl-body{display:flex;flex-direction:column;gap:2px;max-height:min(52vh,360px);overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--dsw-alias-scrollbar-bg-l2) transparent}',
       '.dsh-phl-row{display:flex;align-items:center;gap:4px;border-radius:8px}',
       '.dsh-phl-row:hover{background:var(--dsw-alias-interactive-bg-hover)}',
+      '.dsh-phl-grip{display:inline-flex;align-items:center;justify-content:center;width:14px;flex:0 0 auto;padding-left:2px;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:1;cursor:grab;user-select:none;opacity:.55;transition:opacity .12s ease}',
+      '.dsh-phl-row:hover .dsh-phl-grip,.dsh-phl-row:focus-within .dsh-phl-grip{opacity:1}',
+      '.dsh-phl-grip:active{cursor:grabbing}',
+      '.dsh-phl-row.is-dragging{opacity:.45}',
+      '.dsh-phl-row.is-drop-before{box-shadow:0 -2px 0 var(--dsw-alias-border-selected)}',
+      '.dsh-phl-row.is-drop-after{box-shadow:0 2px 0 var(--dsw-alias-border-selected)}',
       '.dsh-phl-row-main{display:flex;flex-direction:column;align-items:flex-start;gap:2px;flex:1 1 auto;min-width:0;padding:7px 8px;border:0;border-radius:8px;background:transparent;text-align:left;cursor:pointer;font:inherit;color:inherit}',
       '.dsh-phl-row-title{font-weight:500;color:var(--dsw-alias-label-primary)}',
       '.dsh-phl-row-hint{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--dsw-alias-label-tertiary)}',
