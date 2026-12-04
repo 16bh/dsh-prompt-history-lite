@@ -36,16 +36,6 @@ window.__ModuleLoader__.load({
     const TEXT_INTERACTION_ID = 'prompt-history-lite-selection'
 
     /* ---------------------------------------------------------------- */
-    /* 选中文本 → 输入框：按 session 共享 inputActions                   */
-    /* ---------------------------------------------------------------- */
-
-    // 输入框动作行（conversation.input.right）拿得到 inputActions；
-    // 选区浮层（conversation.chat.text-interaction）拿不到，所以在这里按 session 转交。
-    const inputActionsBySession = new Map()
-    // 最近一次打开浮层的选区：浮层组件挂载时没有 props.sessionId，靠这份记录找 owner
-    let lastSelection = null
-
-    /* ---------------------------------------------------------------- */
     /* 设置：localStorage，两个开关，默认全开                            */
     /* ---------------------------------------------------------------- */
 
@@ -1418,16 +1408,6 @@ window.__ModuleLoader__.load({
       const liveRef = useRef({ draft: draft, phase: phase, inputActions: props.inputActions, sessionId: sessionId })
       liveRef.current = { draft: draft, phase: phase, inputActions: props.inputActions, sessionId: sessionId }
 
-      // 把本会话的 inputActions 交给选区浮层用（浮层自己拿不到）
-      const inputActions = props.inputActions
-      useEffect(function () {
-        if (sessionId === '' || inputActions === null || inputActions === undefined) return undefined
-        inputActionsBySession.set(sessionId, inputActions)
-        return function () {
-          if (inputActionsBySession.get(sessionId) === inputActions) inputActionsBySession.delete(sessionId)
-        }
-      }, [sessionId, inputActions])
-
       const browseRef = useRef(null)
       if (browseRef.current === null) browseRef.current = createBrowse()
 
@@ -1606,59 +1586,36 @@ window.__ModuleLoader__.load({
 
     // 宿主负责选区判定、定位、外部点击/Escape 关闭；这里只画两个按钮。
     function SelectionInsertAction(props) {
-      const readText = typeof props.readText === 'function' ? props.readText : null
-      const capturedRef = useRef('')
-      if (capturedRef.current === '' && readText !== null) {
-        const initial = readText()
-        if (typeof initial === 'string') capturedRef.current = initial
-      }
-
-      function currentText() {
-        const now = readText !== null ? readText() : null
-        if (typeof now === 'string' && now !== '') {
-          capturedRef.current = now
-          return now
-        }
-        return capturedRef.current
-      }
-
-      function close() {
-        if (typeof props.clearSelection === 'function') props.clearSelection()
-        if (typeof props.dismiss === 'function') props.dismiss()
-      }
+      const { useSession, inputActions, readText, clearSelection, dismiss } = props
+      const enabled = useSession(function (session) {
+        return !session.removed && (session.subagent === null || session.subagent.address.mode === 'continuable')
+      })
+      useEffect(function () {
+        if (!enabled) dismiss()
+      }, [enabled, dismiss])
+      if (!enabled) return null
 
       function run(mode) {
-        const text = currentText()
-        if (text === '') {
-          close()
-          return
-        }
-        const ownerSession = lastSelection === null ? '' : lastSelection.sessionId
-        const actions = ownerSession === '' ? undefined : inputActionsBySession.get(ownerSession)
-        if (actions === undefined) {
-          toast('没能写进输入框：请先点一下输入框，再重新选一次')
-          close()
+        const text = readText()
+        if (text === null) {
+          dismiss()
           return
         }
         let inserted = false
         try {
-          if (mode === 'quote' && typeof actions.insertQuote === 'function') {
-            inserted = actions.insertQuote(text) === true
-          } else {
-            const span = typeof actions.captureInsertion === 'function' ? actions.captureInsertion() : undefined
-            if (span !== undefined && typeof actions.insertText === 'function') {
-              inserted = actions.insertText(text, span) === true
-            }
-          }
+          inserted = mode === 'quote'
+            ? inputActions.insertQuote(text)
+            : inputActions.insertText(text, inputActions.captureInsertion())
         } catch (error) {
           inserted = false
         }
-        close()
         if (!inserted) {
           toast('没能写进输入框：请把光标放进输入框后再试一次')
           return
         }
-        focusEditor()
+        clearSelection()
+        dismiss()
+        if (mode === 'insert') focusEditor()
       }
 
       return h('div', { className: 'dsh-phl-surface' },
@@ -1666,14 +1623,14 @@ window.__ModuleLoader__.load({
           type: 'button',
           className: 'dsh-phl-surface-btn',
           title: '把选中的文字直接写进输入框',
-          onMouseDown: function (event) { event.preventDefault() },
+          onPointerDown: function (event) { event.preventDefault() },
           onClick: function () { run('insert') },
         }, '插入'),
         h('button', {
           type: 'button',
           className: 'dsh-phl-surface-btn',
           title: '以引用形式放进输入框，发送时是 Markdown 引用块',
-          onMouseDown: function (event) { event.preventDefault() },
+          onPointerDown: function (event) { event.preventDefault() },
           onClick: function () { run('quote') },
         }, '引用'))
     }
@@ -1776,19 +1733,21 @@ window.__ModuleLoader__.load({
               if (request.trigger !== 'selection') return
               const text = request.readText()
               if (typeof text !== 'string' || text.trim() === '') return
-              const sessionId = String(request.sessionId)
-              if (!inputActionsBySession.has(sessionId)) return
-              lastSelection = { sessionId: sessionId, text: text }
               request.open()
             },
           })
         })
 
-        // 浮层本体：keyed slot，key 必须等于上面的 interaction id
+        // 内置引用先打开浮层时，覆盖 quote 的渲染内容并保留引用动作。
+        // 内置引用未接管时，独立的交互 ID 仍使用同一个浮层组件。
         ctx.effect(function () {
-          return ctx.slots.inject('conversation.chat.text-interaction', function () {
-            return ctx.slots.register(
-              { key: 'prompt-history-lite-selection', name: 'conversation.chat.text-interaction' },
+          return ctx.slots.inject('conversation.chat.text-interaction', function* () {
+            yield ctx.slots.register(
+              { key: 'quote', name: 'conversation.chat.text-interaction', priority: -1 },
+              SelectionInsertAction,
+            )
+            yield ctx.slots.register(
+              { key: TEXT_INTERACTION_ID, name: 'conversation.chat.text-interaction' },
               SelectionInsertAction,
             )
           })
