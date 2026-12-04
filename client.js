@@ -28,7 +28,9 @@ window.__ModuleLoader__.load({
     const PREFS_KEY = 'dsh-prompt-history-lite.prefs'
     const STYLE_ID = 'dsh-prompt-history-lite-style'
     const MAX_DRAFT_CHARS = 12000
-    const TOAST_MS = 6000
+    const TOAST_MS = 2500
+    // 带撤销按钮的提示要留出操作时间，但没有按钮的提示不该一直盖住输入框
+    const TOAST_ACTION_MS = 4500
     const COMPOSER_CARD = '[data-composer-card]'
     const EDITOR_HOST = '[data-composer-input]'
     const OPEN_MENU = '[role="listbox"]'
@@ -516,7 +518,8 @@ window.__ModuleLoader__.load({
       }
       toastEl.classList.add('is-on')
       window.clearTimeout(toastTimer)
-      toastTimer = window.setTimeout(hideToast, TOAST_MS)
+      const hasAction = action !== undefined && action !== null
+      toastTimer = window.setTimeout(hideToast, hasAction ? TOAST_ACTION_MS : TOAST_MS)
     }
 
     /* ---------------------------------------------------------------- */
@@ -1755,8 +1758,8 @@ window.__ModuleLoader__.load({
       '.dsh-phl-primary:disabled{opacity:.45;cursor:default}',
       '.dsh-phl-tool:disabled{opacity:.4;cursor:default;background:transparent}',
       '.dsh-phl-toast{position:fixed;left:50%;bottom:48px;z-index:2147483001;display:flex;align-items:center;gap:10px;max-width:min(560px,calc(100vw - 48px));padding:9px 14px;border-radius:10px;background:var(--dsw-alias-toast-bg);color:var(--dsw-alias-toast-label);box-shadow:var(--dsw-elevation-prominent);font-size:13px;line-height:1.45;opacity:0;transform:translate(-50%,8px);pointer-events:none;transition:opacity .16s ease,transform .16s ease}',
-      '.dsh-phl-toast.is-on{opacity:1;transform:translate(-50%,0);pointer-events:auto}',
-      '.dsh-phl-toast-action{border:0;background:transparent;color:var(--dsw-alias-toast-action);font:inherit;font-weight:600;text-decoration:underline;cursor:pointer;padding:0}',
+      '.dsh-phl-toast.is-on{opacity:1;transform:translate(-50%,0)}',
+      '.dsh-phl-toast-action{border:0;background:transparent;color:var(--dsw-alias-toast-action);font:inherit;font-weight:600;text-decoration:underline;cursor:pointer;padding:0;pointer-events:auto}',
       '.dsh-phl-surface{display:inline-flex;align-items:center;gap:2px;padding:3px;border:1px solid var(--dsw-alias-border-l3);border-radius:10px;background:var(--dsw-alias-bg-layer-1);box-shadow:var(--dsw-elevation-prominent)}',
       '.dsh-phl-surface-btn{border:0;border-radius:7px;padding:5px 10px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;line-height:1.2;cursor:pointer;white-space:nowrap}',
       '.dsh-phl-surface-btn:hover{background:var(--dsw-alias-interactive-bg-hover)}',
