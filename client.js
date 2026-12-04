@@ -28,6 +28,8 @@ window.__ModuleLoader__.load({
     const PREFS_KEY = 'dsh-prompt-history-lite.prefs'
     const STYLE_ID = 'dsh-prompt-history-lite-style'
     const MAX_DRAFT_CHARS = 12000
+    // 只有失败/被拦下的动作才提示，成功路径不出声音
+    const TOAST_MS = 3000
     const COMPOSER_CARD = '[data-composer-card]'
     const EDITOR_HOST = '[data-composer-input]'
     const OPEN_MENU = '[role="listbox"]'
@@ -382,13 +384,6 @@ window.__ModuleLoader__.load({
       return { item: list[at], index: at }
     }
 
-    async function restoreTemplate(item, index) {
-      const list = (await freshTemplates()).slice()
-      const at = Math.max(0, Math.min(index, list.length))
-      list.splice(at, 0, item)
-      await persistTemplates(list)
-    }
-
     // 拖动排序：把 id 挪到 targetId 前/后。顺序就是文件里数组的顺序，所以整表写回去
     async function moveTemplate(id, targetId, placeAfter) {
       const list = (await freshTemplates()).slice()
@@ -479,10 +474,53 @@ window.__ModuleLoader__.load({
     }
 
     /* ---------------------------------------------------------------- */
-    /* 轻提示已按使用方要求整体去掉，保留空实现让动作路径不再弹任何提示    */
+    /* 轻提示：只用于失败，原生 DOM，挂在输入框上方                      */
     /* ---------------------------------------------------------------- */
 
-    function toast() {}
+    let toastEl = null
+    let toastTimer = 0
+
+    function hideToast() {
+      if (toastEl !== null) toastEl.classList.remove('is-on')
+    }
+
+    // 量不到输入框时退回底部居中
+    function placeToast() {
+      if (toastEl === null) return
+      const card = document.querySelector(COMPOSER_CARD)
+      if (card === null) {
+        toastEl.style.left = '50%'
+        toastEl.style.top = 'auto'
+        toastEl.style.bottom = '48px'
+        return
+      }
+      const rect = card.getBoundingClientRect()
+      const gap = 8
+      const half = toastEl.offsetWidth / 2
+      const centerX = rect.left + rect.width / 2
+      const left = Math.min(Math.max(centerX, half + gap), window.innerWidth - half - gap)
+      const height = toastEl.offsetHeight
+      const above = rect.top - height - gap
+      const top = above >= gap ? above : rect.bottom + gap
+      toastEl.style.left = Math.round(left) + 'px'
+      toastEl.style.bottom = 'auto'
+      toastEl.style.top = Math.round(Math.min(Math.max(top, gap), window.innerHeight - height - gap)) + 'px'
+    }
+
+    function toast(message) {
+      if (typeof document === 'undefined') return
+      if (toastEl === null) {
+        toastEl = document.createElement('div')
+        toastEl.className = 'dsh-phl-toast'
+        toastEl.setAttribute('role', 'status')
+        document.body.appendChild(toastEl)
+      }
+      toastEl.textContent = message
+      placeToast()
+      toastEl.classList.add('is-on')
+      window.clearTimeout(toastTimer)
+      toastTimer = window.setTimeout(hideToast, TOAST_MS)
+    }
 
     /* ---------------------------------------------------------------- */
     /* ✨ 提示词增强                                                     */
@@ -648,7 +686,7 @@ window.__ModuleLoader__.load({
         const text = target.text()
         if (text === '') return
         void writeClipboard(text).then(function (ok) {
-          toast(ok ? '已复制改写结果' : '复制失败，请手动选中复制')
+          if (ok !== true) toast('复制失败，请手动选中复制')
         })
       })
       copyButton.disabled = true
@@ -790,22 +828,6 @@ window.__ModuleLoader__.load({
           actions.setDraft(value)
           focusEditor()
           closePanel()
-          toast('已应用改写', {
-            label: '撤销',
-            run: function () {
-              if (aliveRef.current === false) return
-              // 应用之后用户又编辑过，撤销会把新写的内容也吞掉
-              if (draftRef.current !== value) {
-                toast('草稿已经改过，没有撤销')
-                return
-              }
-              const now = actionsRef.current
-              if (now !== null && now !== undefined && typeof now.setDraft === 'function') {
-                now.setDraft(text)
-                focusEditor()
-              }
-            },
-          })
         }
 
         async function fetchOnce() {
@@ -1241,7 +1263,6 @@ window.__ModuleLoader__.load({
               return
             }
             renderList()
-            toast(editing ? '已保存模板「' + saved.title + '」' : '已添加模板「' + saved.title + '」')
           }
 
           function onFormKey(event) {
@@ -1259,16 +1280,6 @@ window.__ModuleLoader__.load({
           removeTemplate(item.id).then(function (removed) {
             if (removed === null) return
             renderList()
-            toast('已删除模板「' + item.title + '」', {
-              label: '撤销',
-              run: function () {
-                restoreTemplate(removed.item, removed.index).then(function () {
-                  renderList()
-                }).catch(function (error) {
-                  toast('撤销失败：' + messageOf(error))
-                })
-              },
-            })
           }).catch(function (error) {
             toast('没能删除模板：' + messageOf(error))
           })
@@ -1719,6 +1730,8 @@ window.__ModuleLoader__.load({
       '@media (max-width:720px){.dsh-phl-enh-cols{grid-template-columns:1fr}}',
       '.dsh-phl-primary:disabled{opacity:.45;cursor:default}',
       '.dsh-phl-tool:disabled{opacity:.4;cursor:default;background:transparent}',
+      '.dsh-phl-toast{position:fixed;left:50%;bottom:48px;z-index:2147483001;max-width:min(560px,calc(100vw - 48px));padding:9px 14px;border-radius:10px;background:var(--dsw-alias-toast-bg);color:var(--dsw-alias-toast-label);box-shadow:var(--dsw-elevation-prominent);font-size:13px;line-height:1.45;opacity:0;transform:translate(-50%,8px);pointer-events:none;transition:opacity .16s ease,transform .16s ease}',
+      '.dsh-phl-toast.is-on{opacity:1;transform:translate(-50%,0)}',
       '.dsh-phl-surface{display:inline-flex;align-items:center;gap:2px;padding:3px;border:1px solid var(--dsw-alias-border-l3);border-radius:10px;background:var(--dsw-alias-bg-layer-1);box-shadow:var(--dsw-elevation-prominent)}',
       '.dsh-phl-surface-btn{border:0;border-radius:7px;padding:5px 10px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;line-height:1.2;cursor:pointer;white-space:nowrap}',
       '.dsh-phl-surface-btn:hover{background:var(--dsw-alias-interactive-bg-hover)}',
