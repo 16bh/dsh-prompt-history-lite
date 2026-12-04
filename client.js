@@ -28,9 +28,9 @@ window.__ModuleLoader__.load({
     const PREFS_KEY = 'dsh-prompt-history-lite.prefs'
     const STYLE_ID = 'dsh-prompt-history-lite-style'
     const MAX_DRAFT_CHARS = 12000
-    const TOAST_MS = 2500
+    const TOAST_MS = 2000
     // 带撤销按钮的提示要留出操作时间，但没有按钮的提示不该一直盖住输入框
-    const TOAST_ACTION_MS = 4500
+    const TOAST_ACTION_MS = 3000
     const COMPOSER_CARD = '[data-composer-card]'
     const EDITOR_HOST = '[data-composer-input]'
     const OPEN_MENU = '[role="listbox"]'
@@ -492,6 +492,29 @@ window.__ModuleLoader__.load({
       if (toastEl !== null) toastEl.classList.remove('is-on')
     }
 
+    // 提示挂在输入框上方，不压住输入框和发送按钮；量不到输入框时退回底部居中
+    function placeToast() {
+      if (toastEl === null) return
+      const card = document.querySelector(COMPOSER_CARD)
+      if (card === null) {
+        toastEl.style.left = '50%'
+        toastEl.style.top = 'auto'
+        toastEl.style.bottom = '48px'
+        return
+      }
+      const rect = card.getBoundingClientRect()
+      const gap = 8
+      const half = toastEl.offsetWidth / 2
+      const centerX = rect.left + rect.width / 2
+      const left = Math.min(Math.max(centerX, half + gap), window.innerWidth - half - gap)
+      const height = toastEl.offsetHeight
+      const above = rect.top - height - gap
+      const top = above >= gap ? above : rect.bottom + gap
+      toastEl.style.left = Math.round(left) + 'px'
+      toastEl.style.bottom = 'auto'
+      toastEl.style.top = Math.round(Math.min(Math.max(top, gap), window.innerHeight - height - gap)) + 'px'
+    }
+
     function toast(message, action) {
       if (typeof document === 'undefined') return
       if (toastEl === null) {
@@ -516,6 +539,7 @@ window.__ModuleLoader__.load({
         })
         toastEl.appendChild(button)
       }
+      placeToast()
       toastEl.classList.add('is-on')
       window.clearTimeout(toastTimer)
       const hasAction = action !== undefined && action !== null
