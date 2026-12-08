@@ -1,6 +1,6 @@
 {
   "name": "dsh-prompt-history-lite",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Lightweight prompt helper for the DeepSeek Harness composer: recall the last message with Up, rewrite a draft into a structured prompt, insert reusable templates, and insert selected conversation text without copying.",
   "type": "module",
   "license": "MIT",
