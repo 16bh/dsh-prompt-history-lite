@@ -1586,7 +1586,7 @@ window.__ModuleLoader__.load({
 
     // 宿主负责选区判定、定位、外部点击/Escape 关闭；这里只画两个按钮。
     function SelectionInsertAction(props) {
-      const { useSession, inputActions, readText, clearSelection, dismiss } = props
+      const { useSession, inputActions, readText, clearSelection, dismiss, focusInput } = props
       const enabled = useSession(function (session) {
         return !session.removed && (session.subagent === null || session.subagent.address.mode === 'continuable')
       })
@@ -1615,7 +1615,7 @@ window.__ModuleLoader__.load({
         }
         clearSelection()
         dismiss()
-        if (mode === 'insert') focusEditor()
+        if (mode === 'insert') focusInput()
       }
 
       return h('div', { className: 'dsh-phl-surface' },
@@ -1715,7 +1715,7 @@ window.__ModuleLoader__.load({
     /* ---------------------------------------------------------------- */
 
     return {
-      inject: ['slots', 'uiConversation'],
+      inject: ['slots', 'uiConversation', 'sessions', 'conversation'],
       apply(ctx) {
         if (typeof document !== 'undefined' && document.getElementById(STYLE_ID) === null) injectStyle()
 
@@ -1740,14 +1740,23 @@ window.__ModuleLoader__.load({
 
         // 内置引用先打开浮层时，覆盖 quote 的渲染内容并保留引用动作。
         // 内置引用未接管时，独立的交互 ID 仍使用同一个浮层组件。
+        function injectSelectionFocus(sessionId) {
+          return {
+            focusInput() {
+              const binding = ctx.sessions.binding(sessionId)
+              if (binding !== undefined) ctx.conversation.input.for(binding.ctx).focus()
+            },
+          }
+        }
+
         ctx.effect(function () {
           return ctx.slots.inject('conversation.chat.text-interaction', function* () {
             yield ctx.slots.register(
-              { key: 'quote', name: 'conversation.chat.text-interaction', priority: -1 },
+              { key: 'quote', name: 'conversation.chat.text-interaction', priority: -1, inject: injectSelectionFocus },
               SelectionInsertAction,
             )
             yield ctx.slots.register(
-              { key: TEXT_INTERACTION_ID, name: 'conversation.chat.text-interaction' },
+              { key: TEXT_INTERACTION_ID, name: 'conversation.chat.text-interaction', inject: injectSelectionFocus },
               SelectionInsertAction,
             )
           })
