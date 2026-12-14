@@ -75,22 +75,22 @@ export function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: HISTORY_PATH,
-    handler: (req, res) => void handleHistory(ctx, req, res),
+    handler: (req, res, peer) => void handleHistory(ctx, req, res, peer),
   }))
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ENHANCE_PATH,
-    handler: (req, res) => void handleEnhance(ctx, req, res),
+    handler: (req, res, peer) => void handleEnhance(ctx, req, res, peer),
   }))
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ENHANCE_STREAM_PATH,
-    handler: (req, res) => void handleEnhanceStream(ctx, req, res),
+    handler: (req, res, peer) => void handleEnhanceStream(ctx, req, res, peer),
   }))
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: TEMPLATES_PATH,
-    handler: (req, res) => void handleTemplates(ctx, req, res),
+    handler: (req, res, peer) => void handleTemplates(ctx, req, res, peer),
   }))
   registerTemplatesTool(ctx)
 }
@@ -99,14 +99,8 @@ export function apply(ctx) {
 /* 路由处理                                                           */
 /* ------------------------------------------------------------------ */
 
-async function handleHistory(ctx, req, res) {
-  let admitted
-  try {
-    admitted = isAdmitted(ctx, req)
-  } catch (error) {
-    return sendJson(res, 500, failure('internal', describe(error)))
-  }
-  if (!admitted) return sendJson(res, 403, failure('forbidden', '当前请求未被本机连接放行'))
+async function handleHistory(ctx, req, res, peer) {
+  if (!isAdmitted(peer)) return sendJson(res, 403, failure('forbidden', '当前请求未被本机连接放行'))
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     return sendJson(res, 405, failure('method', '只支持 GET'))
   }
@@ -127,15 +121,8 @@ async function handleHistory(ctx, req, res) {
  * 两个增强入口共用的校验：放行、方法、请求体、草稿、会话、模型、路由。
  * 不合格时已经写好响应并返回 null。
  */
-async function prepareEnhance(ctx, req, res) {
-  let admitted
-  try {
-    admitted = isAdmitted(ctx, req)
-  } catch (error) {
-    sendJson(res, 500, failure('internal', describe(error)))
-    return null
-  }
-  if (!admitted) {
+async function prepareEnhance(ctx, req, res, peer) {
+  if (!isAdmitted(peer)) {
     sendJson(res, 403, failure('forbidden', '当前请求未被本机连接放行'))
     return null
   }
@@ -184,8 +171,8 @@ async function prepareEnhance(ctx, req, res) {
 }
 
 /** 一次性接口：拿完整结果再返回，给不支持流式的调用方和测试用。 */
-async function handleEnhance(ctx, req, res) {
-  const prepared = await prepareEnhance(ctx, req, res)
+async function handleEnhance(ctx, req, res, peer) {
+  const prepared = await prepareEnhance(ctx, req, res, peer)
   if (prepared === null) return
 
   try {
@@ -197,8 +184,8 @@ async function handleEnhance(ctx, req, res) {
 }
 
 /** 流式接口：一行一帧 NDJSON，最后一帧是 done 或 error。 */
-async function handleEnhanceStream(ctx, req, res) {
-  const prepared = await prepareEnhance(ctx, req, res)
+async function handleEnhanceStream(ctx, req, res, peer) {
+  const prepared = await prepareEnhance(ctx, req, res, peer)
   if (prepared === null) return
 
   // 面板关掉 = 浏览器断开这条连接，顺手把在途的模型调用也掐掉
@@ -396,14 +383,8 @@ function mutateTemplates(step) {
   return run
 }
 
-async function handleTemplates(ctx, req, res) {
-  let admitted
-  try {
-    admitted = isAdmitted(ctx, req)
-  } catch (error) {
-    return sendJson(res, 500, failure('internal', describe(error)))
-  }
-  if (!admitted) return sendJson(res, 403, failure('forbidden', '当前请求未被本机连接放行'))
+async function handleTemplates(ctx, req, res, peer) {
+  if (!isAdmitted(peer)) return sendJson(res, 403, failure('forbidden', '当前请求未被本机连接放行'))
 
   if (req.method === 'GET' || req.method === 'HEAD') {
     try {
@@ -794,27 +775,9 @@ function readBody(req) {
   })
 }
 
-/**
- * 只放行本机 DSH web 自己的连接。与 dsh-session-workspaces 的准入形状一致：
- * 优先 requestRejection，退化到 admit，两者都没有就直接报错而不是默认放行。
- */
-function isAdmitted(ctx, req) {
-  const connection = ctx.connection ?? ctx.get?.('connection')
-  if (connection === undefined || connection === null) return false
-  let authentication
-  try {
-    authentication = ctx.get?.('connection.authentication')
-  } catch {
-    authentication = undefined
-  }
-  if (typeof connection.requestRejection === 'function') {
-    return connection.requestRejection(req) === undefined
-  }
-  if (typeof connection.admit === 'function') {
-    const verdict = connection.admit(req, authentication)
-    return verdict === null || typeof verdict !== 'object' || !('rejection' in verdict)
-  }
-  throw new TypeError('connection exposes neither requestRejection nor admit')
+/** 只放行 webServer 已认证并交给本 handler 的本机 owner 连接。 */
+function isAdmitted(peer) {
+  return peer?.principal.kind === 'owner'
 }
 
 function sendJson(res, status, body) {
